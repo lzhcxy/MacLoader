@@ -36,6 +36,28 @@ pub struct InspectReport {
     pub has_resources: bool,
     pub findings: Vec<Finding>,
     pub score: u32,
+    /// 签名验证结果（osslsigncode verify）
+    #[serde(default)]
+    pub signature: String,
+    /// YARA 命中（规则名 + 文件）
+    #[serde(default)]
+    pub yara_hits: Vec<String>,
+    /// PE 结构异常
+    #[serde(default)]
+    pub anomalies: Vec<String>,
+    /// 与基线产物的节级差异（--baseline）
+    #[serde(default)]
+    pub diff: Vec<SectionDiff>,
+}
+
+#[derive(serde::Serialize, Clone, Debug)]
+pub struct SectionDiff {
+    pub name: String,
+    pub left_size: u32,
+    pub right_size: u32,
+    pub left_entropy: f64,
+    pub right_entropy: f64,
+    pub changed: bool,
 }
 
 fn find(id: &str, title: &str, level: &str, detail: String, hint: &str) -> Finding {
@@ -49,6 +71,11 @@ fn find(id: &str, title: &str, level: &str, detail: String, hint: &str) -> Findi
 }
 
 pub fn inspect(path: &str) -> Result<InspectReport, String> {
+    inspect_with(path, None)
+}
+
+/// 带 YARA 目录的自审。`yara_dir` 为空时跳过 YARA。
+pub fn inspect_with(path: &str, yara_dir: Option<&str>) -> Result<InspectReport, String> {
     let p = Path::new(path);
     let bytes = fs::read(p).map_err(|e| format!("读取失败: {e}"))?;
     let info = pe::parse(p)?;
@@ -320,6 +347,123 @@ pub fn inspect(path: &str) -> Result<InspectReport, String> {
         ));
     }
 
+    /* 10. 签名有效性（不只是「有证书表」） */
+    let signature;
+    if signed {
+        match crate::builder::sign::verify_signature(p) {
+            Ok(c) if c.integrity && c.trusted => {
+                signature = "valid".into();
+                f.push(find("signverify", "签名有效性", "pass", c.detail, ""));
+            }
+            Ok(c) if c.integrity => {
+                signature = "self-signed".into();
+                f.push(find(
+                    "signverify",
+                    "签名有效性",
+                    "warn",
+                    format!("摘要一致，但证书链不受信任（自签名）: {}", c.detail),
+                    "自签名产物在 SmartScreen/多数引擎下仍按未签名对待；要过链校验需导入受信证书。",
+                ));
+            }
+            Ok(c) => {
+                signature = "invalid".into();
+                f.push(find(
+                    "signverify",
+                    "签名有效性",
+                    "fail",
+                    format!("签名摘要不匹配: {}", c.detail),
+                    "签名后被改写（时间戳/资源/CheckSum）会破坏摘要；检查签名顺序。",
+                ));
+            }
+            Err(e) => {
+                signature = format!("unknown: {e}");
+                f.push(find(
+                    "signverify",
+                    "签名有效性",
+                    "warn",
+                    format!("无法校验（{e}）"),
+                    "安装 osslsigncode 后可做签名回读。",
+                ));
+            }
+        }
+    } else {
+        signature = "none".into();
+    }
+
+    /* 11. PE 结构异常：Rich Header / PDB 路径 / 非标准节名 */
+    let mut anomalies = Vec::new();
+    if find_subslice(&bytes, b"Rich").is_none() {
+        anomalies.push("无 Rich header（mingw 产物常态）".into());
+    }
+    if let Some(pdb) = pdb_path(&bytes) {
+        anomalies.push(format!("残留 PDB 路径: {pdb}"));
+    }
+    for sec in &info.sections {
+        let n = sec.name.trim_end_matches('\0');
+        if !n.is_empty()
+            && !matches!(
+                n,
+                ".text" | ".data" | ".rdata" | ".rsrc" | ".bss" | ".idata" | ".edata"
+                    | ".reloc" | ".tls" | ".debug" | ".pdata" | ".xdata" | ".CRT" | ".gfids"
+            )
+            && !n.starts_with('/')
+        {
+            anomalies.push(format!("非标准节名: {n}"));
+        }
+    }
+    if let Some(iat) = &iat {
+        if iat.len() < 8 {
+            anomalies.push(format!("导入函数过少（{} 个）", iat.len()));
+        }
+    }
+    if anomalies.is_empty() {
+        f.push(find("anomaly", "PE 结构异常", "pass", "未发现".into(), ""));
+    } else {
+        f.push(find(
+            "anomaly",
+            "PE 结构异常",
+            "warn",
+            anomalies.join(" · "),
+            "这些是手工构造/交叉编译产物的常见指纹；能消除的按提示处理。",
+        ));
+    }
+
+    /* 12. YARA（可选，需要本机 yara 与规则目录） */
+    let mut yara_hits = Vec::new();
+    if let Some(dir) = yara_dir.map(|s| s.trim()).filter(|s| !s.is_empty()) {
+        if Path::new(dir).is_dir() {
+            if let Some(bin) = crate::builder::tools::find(&["yara"]) {
+                let out = std::process::Command::new(bin)
+                    .args(["-r", dir])
+                    .arg(p)
+                    .output();
+                if let Ok(o) = out {
+                    for line in String::from_utf8_lossy(&o.stdout).lines().take(30) {
+                        yara_hits.push(line.to_string());
+                    }
+                }
+            } else {
+                yara_hits.push("未找到 yara 可执行文件，已跳过".into());
+            }
+        } else {
+            yara_hits.push(format!("YARA 目录不存在: {dir}"));
+        }
+    }
+    if !yara_hits.is_empty() {
+        let level = if yara_hits.iter().any(|h| !h.contains("跳过") && !h.contains("不存在")) {
+            "fail"
+        } else {
+            "warn"
+        };
+        f.push(find(
+            "yara",
+            "YARA 规则",
+            level,
+            format!("{} 条", yara_hits.len()),
+            &yara_hits.join("\n"),
+        ));
+    }
+
     let score = f.iter().filter(|x| x.level == "pass").count() as u32 * 10;
     let max = f.len() as u32 * 10;
 
@@ -335,7 +479,30 @@ pub fn inspect(path: &str) -> Result<InspectReport, String> {
         has_resources: info.has_resources,
         findings: f,
         score: (score * 100 / max.max(1)),
+        signature,
+        yara_hits,
+        anomalies,
+        diff: Vec::new(),
     })
+}
+
+/// 从 PE 的 Debug 目录/字节里提取 PDB 路径（RSDS 之后的 NUL 结尾串）。
+fn pdb_path(d: &[u8]) -> Option<String> {
+    let at = find_subslice(d, b"RSDS")?;
+    let mut i = at + 4 + 16 + 4; // GUID + age
+    let start = i;
+    while i < d.len() && d[i] != 0 && i - start < 260 {
+        i += 1;
+    }
+    if i <= start {
+        return None;
+    }
+    let s = String::from_utf8_lossy(&d[start..i]).to_string();
+    if s.len() >= 4 && s.chars().all(|c| c.is_ascii_graphic() || c == ' ') {
+        Some(s)
+    } else {
+        None
+    }
 }
 
 fn machine_unknown(other: u16, size: u64, sha256: String) -> InspectReport {
@@ -357,7 +524,57 @@ fn machine_unknown(other: u16, size: u64, sha256: String) -> InspectReport {
             "确认产物确实是 Windows PE。",
         )],
         score: 0,
+        signature: "unknown".into(),
+        yara_hits: Vec::new(),
+        anomalies: Vec::new(),
+        diff: Vec::new(),
     }
+}
+
+/// 两个产物的节级差异：只比结构与熵，不做逐字节 diff（体积大且噪声多）。
+pub fn diff_sections(left: &str, right: &str) -> Result<Vec<SectionDiff>, String> {
+    let a = pe::parse(Path::new(left))?;
+    let b = pe::parse(Path::new(right))?;
+    let mut out = Vec::new();
+    let mut seen = std::collections::BTreeSet::new();
+    for s in &a.sections {
+        let name = s.name.trim_end_matches('\0').to_string();
+        seen.insert(name.clone());
+        let other = b
+            .sections
+            .iter()
+            .find(|x| x.name.trim_end_matches('\0') == name);
+        let (rs, re, changed) = match other {
+            Some(o) => (
+                o.raw_size,
+                o.entropy,
+                o.raw_size != s.raw_size || (o.entropy - s.entropy).abs() > 0.05,
+            ),
+            None => (0, 0.0, true),
+        };
+        out.push(SectionDiff {
+            name,
+            left_size: s.raw_size,
+            right_size: rs,
+            left_entropy: s.entropy,
+            right_entropy: re,
+            changed,
+        });
+    }
+    for s in &b.sections {
+        let name = s.name.trim_end_matches('\0').to_string();
+        if !seen.contains(&name) {
+            out.push(SectionDiff {
+                name,
+                left_size: 0,
+                right_size: s.raw_size,
+                left_entropy: 0.0,
+                right_entropy: s.entropy,
+                changed: true,
+            });
+        }
+    }
+    Ok(out)
 }
 
 fn max_entropy(s: &[pe::SectionInfo]) -> f64 {

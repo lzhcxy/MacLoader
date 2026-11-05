@@ -180,6 +180,8 @@ const HARDEN_ITEMS = [
   ["h_indirect", "indirect"],
   ["h_diskssn", "diskssn"],
   ["h_stomp", "stomp"],
+  ["h_etwti", "etwti"],
+  ["h_amsi", "amsi"],
 ];
 
 function hardenList() {
@@ -344,6 +346,16 @@ function collectOpts() {
     show_errors: $("h_msg").checked,
     icon: pickedIcon,
     cert_subject: $("certSubj").value.trim(),
+    emit: $("emit") ? $("emit").value : "exe",
+    cipher: $("cipher") ? $("cipher").value : "xor",
+    inject: $("inject") ? $("inject").value : "none",
+    inject_target: $("injectTarget") ? $("injectTarget").value.trim() : "",
+    preset: $("preset") ? $("preset").value : "",
+    manifest: $("manifest") ? $("manifest").value : "",
+    sign_alg: "sha256",
+    pfx: "",
+    pfx_pass: "",
+    yara_dir: "",
   };
 }
 
@@ -770,6 +782,37 @@ async function runInspect(path) {
 
 $("insBtn").addEventListener("click", () => runInspect($("insPath").value.trim()));
 
+async function runVerify() {
+  const path = $("insPath").value.trim();
+  if (!path) {
+    setLog("[ERROR] 先选一个产物");
+    setLogOpen(true);
+    return;
+  }
+  const btn = $("verifyBtn");
+  btn.disabled = true;
+  try {
+    const r = await invoke("verify_exe", {
+      path,
+      backend: $("verifyBackend").value,
+      timeoutMs: 30000,
+      command: $("verifyCmd") ? $("verifyCmd").value.trim() : "",
+    });
+    setLog(
+      `[验证] backend=${r.backend} marker=${r.marker} exit=${r.exit_code} ${r.ok ? "通过" : "未通过"}\n` +
+        (r.stdout || "") +
+        (r.error ? "\n" + r.error : "")
+    );
+    setLogOpen(true);
+  } catch (e) {
+    setLog("[ERROR] 验证失败: " + e);
+    setLogOpen(true);
+  } finally {
+    btn.disabled = false;
+  }
+}
+$("verifyBtn").addEventListener("click", runVerify);
+
 /* ==========================================================================
    配置方案
    ========================================================================== */
@@ -836,6 +879,12 @@ function applyOpts(o) {
   setv("timeValue", o.time_value);
   // TSA 界面已移除（见 index.html），固定用默认值
   setv("certSubj", o.cert_subject);
+  setv("emit", o.emit || "exe");
+  setv("cipher", o.cipher || "xor");
+  setv("inject", o.inject || "none");
+  setv("injectTarget", o.inject_target);
+  setv("preset", o.preset);
+  setv("manifest", o.manifest);
   setv("console", o.console ? "console" : "gui");
   $("h_obf").checked = !!o.obfuscate;
   $("h_res").checked = !!o.res_full;

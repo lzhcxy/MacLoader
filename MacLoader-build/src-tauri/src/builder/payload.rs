@@ -98,6 +98,15 @@ pub fn parse_payload(path: &str) -> Result<Vec<u8>, String> {
     let text_ext = matches!(ext.as_str(), "c" | "txt" | "h" | "hpp" | "cpp" | "cc" | "hex" | "json");
     // 明确是二进制载荷的扩展名：无条件按原始字节处理
     let bin_ext = matches!(ext.as_str(), "bin" | "raw" | "exe" | "dll" | "so" | "dylib");
+    // base64 文本转储
+    let b64_ext = matches!(ext.as_str(), "b64" | "b64txt");
+
+    if b64_ext {
+        if let Some(d) = crate::builder::convert::decode_base64_text(&raw) {
+            return Ok(d);
+        }
+        return Err("base64 文本解析失败（需 >=64 字符、长度为 4 的倍数）".into());
+    }
 
     let as_text = if bin_ext {
         false
@@ -144,6 +153,12 @@ pub fn parse_payload(path: &str) -> Result<Vec<u8>, String> {
             }
         }
     }
+    // 再兜底: base64 文本（只接受足够长且字符集严格匹配的）
+    if out.is_empty() {
+        if let Some(d) = crate::builder::convert::decode_base64_text(&raw) {
+            out = d;
+        }
+    }
     if out.is_empty() {
         return Err("未能从文本中解析出任何字节".into());
     }
@@ -184,6 +199,15 @@ mod tests {
     fn pure_hex_text() {
         let p = tmp("hex.txt", b"9090cc00");
         assert_eq!(parse_payload(&p).unwrap(), vec![0x90, 0x90, 0xcc, 0x00]);
+    }
+
+    #[test]
+    fn base64_text_is_decoded() {
+        let data: Vec<u8> = (0..48u32).map(|i| (i * 7 % 251) as u8).collect();
+        let s = crate::builder::encode::b64_encode(&data);
+        assert!(s.len() >= 64);
+        let p = tmp("b64.b64", s.as_bytes());
+        assert_eq!(parse_payload(&p).unwrap(), data);
     }
 
     #[test]

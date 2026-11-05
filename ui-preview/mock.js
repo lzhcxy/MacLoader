@@ -256,6 +256,31 @@ $fk28mz = tz8ma1(base64_decode($b1nre8sq), 0x7A);
           case "inspect_exe":
             await sleep(220);
             return INSPECT;
+          case "verify_exe":
+            await sleep(200);
+            return {
+              ok: true,
+              backend: a.backend || "wine",
+              ran: true,
+              marker: true,
+              exit_code: 0,
+              elapsed_ms: 180,
+              stdout: "VERIFY_OK ready",
+              stderr: "",
+              error: "",
+              marker_path: "/tmp/macloader_verify.marker",
+            };
+          case "experiments_list":
+            return [
+              { ts: 1760400000, kind: "build", label: "loader.exe", sha256: "ab".repeat(32), size: 245248, score: 70, verify_ok: null, note: "" },
+              { ts: 1760400100, kind: "verify", label: "loader.exe", sha256: "ab".repeat(32), size: 245248, score: null, verify_ok: true, note: "" },
+            ];
+          case "experiments_stats":
+            return [
+              { group: a.facet || "encoding", value: "chunk", total: 12, verified: 4, passed: 3, avg_score: 70, pass_rate: 0.75 },
+            ];
+          case "experiments_clear":
+            return null;
           case "profile_save":
             return "/Users/demo/.macloader/profiles/" + a.name + ".json";
           case "profile_list":

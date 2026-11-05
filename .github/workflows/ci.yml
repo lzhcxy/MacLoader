@@ -1,0 +1,146 @@
+name: CI
+
+# 三道闸：单元测试 → 端到端（真 mingw）→ 真打一次 .app。
+# 目标是挡住三类问题：改完前端忘了 verify、e2e 链路断、bundle 只在作者机器上能出。
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+
+jobs:
+  # ---------------------------------------------------------------- 单元测试
+  unit:
+    name: 单元测试 / ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-14, windows-latest]
+    defaults:
+      run:
+        working-directory: MacLoader-build/src-tauri
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: MacLoader-build/src-tauri
+
+      - name: cargo test
+        run: cargo test --release
+
+  # ------------------------------------------------------- 端到端（需要 mingw）
+  e2e:
+    name: 端到端 / ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-14, windows-latest]
+    defaults:
+      run:
+        working-directory: MacLoader-build/src-tauri
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: MacLoader-build/src-tauri
+
+      - name: 装 mingw-w64（macOS）
+        if: runner.os == 'macOS'
+        run: brew install mingw-w64 osslsigncode
+
+      - name: 装 mingw-w64（Windows / MSYS2）
+        if: runner.os == 'Windows'
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          update: false
+          install: mingw-w64-ucrt-x86_64-gcc openssl mingw-w64-ucrt-x86_64-osslsigncode
+          path-type: inherit
+
+      - name: 先构建主程序（e2e 里要起真进程）
+        run: cargo build --release
+
+      - name: 跑 e2e
+        # --test-threads=1：e2e 会改 MACLOADER_SEED 这类进程级环境变量
+        run: cargo test --release -- --ignored --test-threads=1
+
+  # ------------------------------------------------- 真打一次 .app 并校验内嵌
+  bundle:
+    name: 构建 .app + 一致性校验
+    runs-on: macos-14
+    defaults:
+      run:
+        working-directory: MacLoader-build
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: MacLoader-build/src-tauri
+
+      - name: 装 Tauri CLI
+        run: npm install -g @tauri-apps/cli@^2
+
+      - name: cargo tauri build
+        working-directory: MacLoader-build/src-tauri
+        run: tauri build
+
+      - name: tools/verify.sh（dist → 二进制逐字节）
+        run: ./tools/verify.sh
+
+      - name: 上传产物
+        uses: actions/upload-artifact@v4
+        with:
+          name: MacLoader-app
+          path: MacLoader-build/src-tauri/target/release/bundle/macos/MacLoader.app
+          if-no-files-found: error
+
+  # --------------------------------------------------------- 体检（不阻塞合入）
+  # 代码库还没按 rustfmt 统一过，clippy 也有存量告警；先跑成"可见但不拦路"，
+  # 清理干净后把这两个 job 的 continue-on-error 去掉即可转为门禁。
+  hygiene:
+    name: fmt + clippy（仅提示）
+    runs-on: macos-14
+    continue-on-error: true
+    defaults:
+      run:
+        working-directory: MacLoader-build/src-tauri
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: MacLoader-build/src-tauri
+
+      - name: cargo fmt --check
+        run: cargo fmt --all -- --check
+
+      - name: cargo clippy
+        run: cargo clippy --release --all-targets -- -D warnings

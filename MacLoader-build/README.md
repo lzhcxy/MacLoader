@@ -28,9 +28,13 @@
 | `sign.rs` | Authenticode 自签名（证书按 subject 缓存） |
 | `payload.rs` | payload 文本 / 二进制解析 |
 | `generate.rs` | 主生成流程 |
-| `variants.rs` | 变体矩阵（一次 16 个，每个只改一处） |
-| `webshell.rs` | Webshell 生成（PHP） |
-| `inspect.rs` | 产物静态自审 |
+| `variants.rs` | 变体矩阵（一次 16 个，每个只改一处，4 线程并行 + 每变体独立随机流） |
+| `webshell.rs` | Webshell 生成（PHP/ASP/ASPX/JSP）+ AES 通道 + 静态自审 + 本地连通性测试 |
+| `inspect.rs` | 产物静态自审（签名回读 / YARA / 结构异常 / 基线 diff） |
+| `verify.rs` | 动态验证（wine / native / command + marker 协议） |
+| `experiments.rs` | 构建/验证实验库（JSONL）与分组统计 |
+| `convert.rs` | 载荷转换（msfvenom / donut / base64） |
+| `emit.rs` | 非 EXE 输出（DLL / HTA） |
 | `profile.rs` | 配置方案持久化 |
 
 ## 构建
@@ -91,6 +95,40 @@ cd src-tauri && cargo test --release
 "工具链固有成本"，由使用者自己权衡。
 
 ## 版本记录
+
+### 1.4.1
+
+工程面收口，无功能变更：
+
+| 项 | 要点 |
+|---|---|
+| CI `.github/workflows/ci.yml` | 四道闸：unit（macOS + Windows）、e2e（装 mingw 后真编译）、bundle（`tauri build` + `verify.sh`）、hygiene（fmt/clippy，暂为提示） |
+| 端到端 `src/e2e.rs` | 4 条 `#[ignore]` 测试：生成→自审、DLL、HTA、**跨进程**同种子可复现 |
+| 本地一键 `tools/ci_local.sh` | 与 CI 同一套，支持 `--fast` / `--e2e-only` |
+| `GenOpts::default` | 由 `#[derive(Default)]` 改为手写，与 serde 默认值逐字段对齐；新增 `default_matches_serde` 钉住 |
+| 文档 | 开发须知补 CI/e2e 两节；CLI 参考修正 `--time` 默认值（`none` → `random`） |
+
+### 1.4.0
+
+新增模块（详见根目录 README）：
+
+| 模块 | 要点 |
+|---|---|
+| 动态验证 `verify.rs` | `LDR_VERIFY_MARKER` / `LDR_VERIFY_ONLY=1`：loader 走到执行前写标记即返回，不引爆载荷；wine/native/command 三档后端 |
+| 实验库 `experiments.rs` | build/verify 两条 JSONL 记录按 sha256 关联，`--stats` / `--attribution` 出通过率 |
+| 并行矩阵 | 4 worker；`rng` 改为 thread-local + `fork_for(label)`，同种子下串行/并行产物逐字节一致 |
+| 输出形态 `emit.rs` | DLL（导出 `Run`/`Load` + DllMain 自动执行）、HTA（PowerShell 反射加载） |
+| 载荷转换 `convert.rs` | `msf:` / `donut:` 前缀；payload 解析补 base64 文本与 `.b64` |
+| 加密/注入 | ChaCha20（Rust + C++，RFC 7539 向量测试）；remote/apc/earlybird 三种注入 |
+| 加固 | `etwti`（Etw* 写入族全部 ret）、`amsi`（AmsiScanBuffer 返回 E_INVALIDARG）；反分析增加 hypervisor/进程/窗口/空闲检测 |
+| 远程加载 | `|` 分隔多 URL、每 URL 重试 2 次、UA 池、`INTERNET_FLAG_NO_UI` |
+| 自审增强 | 签名摘要+链分离判定、YARA、Rich header/PDB/节名/导入数异常、`--baseline` 节级 diff、`--json` |
+| Webshell | PHP AES-256-CBC 通道 + 客户端脚本；`--ws-inspect` 静态规则；`--ws-test` 起 `php -S` 实测 |
+| 资源 | 元数据预设（adobe/office/chrome/…）、中英双语 VERSIONINFO、manifest 提权级别 |
+| 签名 | 外部 PFX、sha1/sha256、多 TSA 重试、签名回读 |
+| 批量 | `--batch jobs.json`（数组或 `{base,items}`） |
+
+单元测试 129 → 157，新增覆盖：ChaCha20 RFC 向量、base64 载荷、AES 通道、Webshell 自审、实验记录、验证后端、种子派生。
 
 ### 1.3.0
 

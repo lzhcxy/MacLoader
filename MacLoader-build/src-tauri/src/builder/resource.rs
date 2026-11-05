@@ -13,14 +13,44 @@ use crate::builder::LIB_ICONS;
 
 /// 版本信息里的字符串：与所选图标保持一致。
 pub fn preset_meta(spec: &str) -> (&'static str, &'static str, &'static str) {
-    let n = spec.strip_prefix("lib:").unwrap_or(spec);
-    match n {
-        "notepad" => ("Microsoft Corporation", "Notepad", "NOTEPAD.EXE"),
-        "word" => ("Microsoft Corporation", "Microsoft Word", "WINWORD.EXE"),
-        "excel" => ("Microsoft Corporation", "Microsoft Excel", "EXCEL.EXE"),
-        "ppt" => ("Microsoft Corporation", "Microsoft PowerPoint", "POWERPNT.EXE"),
-        "pdf" | "pdf-2" | "pdf-3" => ("Adobe Inc.", "Adobe Acrobat Reader", "AcroRd32.exe"),
-        _ => ("", "Application", "app.exe"),
+    let (c, p, f, _) = preset_meta_ex("", spec);
+    (c, p, f)
+}
+
+/// 带显式预设的版本信息：返回 (公司, 产品, 原始文件名, 版本号)。
+/// `preset` 非空时优先于图标推导，便于「图标=记事本、元数据=Adobe」这类
+/// 刻意错配（默认仍要求三者自洽）。
+pub fn preset_meta_ex(
+    preset: &str,
+    spec: &str,
+) -> (&'static str, &'static str, &'static str, &'static str) {
+    match preset.trim().to_lowercase().as_str() {
+        "adobe" => ("Adobe Inc.", "Adobe Acrobat Reader", "AcroRd32.exe", "23.1.20093.0"),
+        "office" => ("Microsoft Corporation", "Microsoft Word", "WINWORD.EXE", "16.0.17328.0"),
+        "chrome" => ("Google LLC", "Google Chrome", "chrome.exe", "124.0.6367.61"),
+        "edge" => ("Microsoft Corporation", "Microsoft Edge", "msedge.exe", "124.0.2478.67"),
+        "notepad" => ("Microsoft Corporation", "Notepad", "NOTEPAD.EXE", "10.0.19041.1"),
+        "7zip" => ("Igor Pavlov", "7-Zip File Manager", "7zFM.exe", "23.01.0.0"),
+        "vscode" => ("Microsoft Corporation", "Visual Studio Code", "Code.exe", "1.89.0.0"),
+        "pdf" | "pdf-2" | "pdf-3" => {
+            ("Adobe Inc.", "Adobe Acrobat Reader", "AcroRd32.exe", "23.1.20093.0")
+        }
+        "word" => ("Microsoft Corporation", "Microsoft Word", "WINWORD.EXE", "16.0.17328.0"),
+        "excel" => ("Microsoft Corporation", "Microsoft Excel", "EXCEL.EXE", "16.0.17328.0"),
+        "ppt" => ("Microsoft Corporation", "Microsoft PowerPoint", "POWERPNT.EXE", "16.0.17328.0"),
+        _ => {
+            let n = spec.strip_prefix("lib:").unwrap_or(spec);
+            match n {
+                "notepad" => ("Microsoft Corporation", "Notepad", "NOTEPAD.EXE", "10.0.19041.1"),
+                "word" => ("Microsoft Corporation", "Microsoft Word", "WINWORD.EXE", "16.0.17328.0"),
+                "excel" => ("Microsoft Corporation", "Microsoft Excel", "EXCEL.EXE", "16.0.17328.0"),
+                "ppt" => ("Microsoft Corporation", "Microsoft PowerPoint", "POWERPNT.EXE", "16.0.17328.0"),
+                "pdf" | "pdf-2" | "pdf-3" => {
+                    ("Adobe Inc.", "Adobe Acrobat Reader", "AcroRd32.exe", "23.1.20093.0")
+                }
+                _ => ("", "Application", "app.exe", "1.0.0.0"),
+            }
+        }
     }
 }
 
@@ -46,9 +76,13 @@ pub fn d_subj() -> String {
 pub fn resolve_subject(opts: &crate::builder::GenOpts) -> String {
     let s = opts.cert_subject.trim();
     if !s.is_empty() {
-        s.to_string()
+        return s.to_string();
+    }
+    let (company, product, _, _) = preset_meta_ex(&opts.preset, opts.icon.trim());
+    if company.is_empty() {
+        d_subj()
     } else {
-        preset_subject(opts.icon.trim())
+        format!("/C=US/O={company}/CN={product}")
     }
 }
 
@@ -93,6 +127,19 @@ pub fn build_res_obj(
     full: bool,
     decoy: Option<&str>,
 ) -> Result<PathBuf, String> {
+    build_res_obj_ext(icon, tmp, arch, full, decoy, "", "")
+}
+
+/// 完整版：额外接受元数据预设与 manifest 提权级别。
+pub fn build_res_obj_ext(
+    icon: Option<&str>,
+    tmp: &Path,
+    arch: &str,
+    full: bool,
+    decoy: Option<&str>,
+    preset: &str,
+    manifest_level: &str,
+) -> Result<PathBuf, String> {
     let mut rc_text = String::new();
     let mut meta_src = String::new();
 
@@ -104,11 +151,16 @@ pub fn build_res_obj(
     }
 
     if full {
-        let (company, desc, orig) = preset_meta(&meta_src);
+        let (company, desc, orig, ver) = preset_meta_ex(preset, &meta_src);
+        let mut nums = [0u32; 4];
+        for (i, part) in ver.split('.').take(4).enumerate() {
+            nums[i] = part.parse().unwrap_or(0);
+        }
+        let filever = format!("{},{},{},{}", nums[0], nums[1], nums[2], nums[3]);
         rc_text.push_str(&format!(
             "1 VERSIONINFO\n\
-             FILEVERSION 6,1,7601,17514\n\
-             PRODUCTVERSION 6,1,7601,17514\n\
+             FILEVERSION {filever}\n\
+             PRODUCTVERSION {filever}\n\
              FILEOS 0x40004L\n\
              FILETYPE 0x1L\n\
              BEGIN\n\
@@ -118,25 +170,42 @@ pub fn build_res_obj(
              \x20   BEGIN\n\
              \x20     VALUE \"CompanyName\", \"{company}\"\n\
              \x20     VALUE \"FileDescription\", \"{desc}\"\n\
-             \x20     VALUE \"FileVersion\", \"6.1.7601.17514\"\n\
+             \x20     VALUE \"FileVersion\", \"{ver}\"\n\
              \x20     VALUE \"InternalName\", \"{orig}\"\n\
              \x20     VALUE \"OriginalFilename\", \"{orig}\"\n\
              \x20     VALUE \"ProductName\", \"{desc}\"\n\
-             \x20     VALUE \"ProductVersion\", \"6.1.7601.17514\"\n\
+             \x20     VALUE \"ProductVersion\", \"{ver}\"\n\
+             \x20   END\n\
+             \x20   BLOCK \"080404B0\"\n\
+             \x20   BEGIN\n\
+             \x20     VALUE \"CompanyName\", \"{company}\"\n\
+             \x20     VALUE \"FileDescription\", \"{desc}\"\n\
+             \x20     VALUE \"FileVersion\", \"{ver}\"\n\
+             \x20     VALUE \"InternalName\", \"{orig}\"\n\
+             \x20     VALUE \"OriginalFilename\", \"{orig}\"\n\
+             \x20     VALUE \"ProductName\", \"{desc}\"\n\
+             \x20     VALUE \"ProductVersion\", \"{ver}\"\n\
              \x20   END\n\
              \x20 END\n\
              \x20 BLOCK \"VarFileInfo\"\n\
              \x20 BEGIN\n\
-             \x20   VALUE \"Translation\", 0x409, 1200\n\
+             \x20   VALUE \"Translation\", 0x409, 1200, 0x804, 1200\n\
              \x20 END\n\
              END\n"
         ));
-        let manifest = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n\
+        let level = if manifest_level.trim() == "requireAdministrator" {
+            "requireAdministrator"
+        } else {
+            "asInvoker"
+        };
+        let manifest = format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n\
 <assembly xmlns=\"urn:schemas-microsoft-com:asm.v1\" manifestVersion=\"1.0\">\n\
 <assemblyIdentity type=\"win32\" name=\"Microsoft.Windows.App\" version=\"6.1.7601.17514\" processorArchitecture=\"*\"/>\n\
-<trustInfo xmlns=\"urn:schemas-microsoft-com:asm.v3\"><security><requestedPrivileges><requestedExecutionLevel level=\"asInvoker\" uiAccess=\"false\"/></requestedPrivileges></security></trustInfo>\n\
+<trustInfo xmlns=\"urn:schemas-microsoft-com:asm.v3\"><security><requestedPrivileges><requestedExecutionLevel level=\"{level}\" uiAccess=\"false\"/></requestedPrivileges></security></trustInfo>\n\
 <dependency><dependentAssembly><assemblyIdentity type=\"win32\" name=\"Microsoft.Windows.Common-Controls\" version=\"6.0.0.0\" processorArchitecture=\"*\" publicKeyToken=\"6595b64144ccf1df\" language=\"*\"/></dependentAssembly></dependency>\n\
-</assembly>\n";
+</assembly>\n"
+        );
         fs::write(tmp.join("app.manifest"), manifest).map_err(|e| e.to_string())?;
         rc_text.push_str("1 24 \"app.manifest\"\n");
     }

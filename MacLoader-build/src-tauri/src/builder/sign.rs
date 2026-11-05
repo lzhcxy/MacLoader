@@ -112,26 +112,122 @@ pub fn ensure_cert(subject: &str) -> Result<(PathBuf, String), String> {
 
 /// 用 osslsigncode 签名；tsa 为空则不打时间戳
 pub fn sign_exe(path: &Path, pfx: &Path, pass: &str, name: &str, tsa: &str) -> Result<(), String> {
-    let osslsc = osslsigncode().ok_or_else(|| "未找到 osslsigncode".to_string())?;
-    let signed = path.with_extension("signed.exe");
-    let _ = fs::remove_file(&signed);
+    sign_exe_ex(path, pfx, pass, name, tsa, "sha256")
+}
 
-    let mut c = Command::new(&osslsc);
-    c.args(["sign", "-pkcs12"])
-        .arg(pfx)
-        .args(["-pass", pass, "-n", name, "-h", "sha256"]);
-    if !tsa.trim().is_empty() {
-        c.args(["-ts", tsa.trim()]);
-    }
-    c.arg("-in").arg(path).arg("-out").arg(&signed);
-    let o = c.output().map_err(|e| e.to_string())?;
-    if !o.status.success() || !signed.exists() {
+/// 带摘要算法与多 TSA 重试的签名。
+///
+/// `tsa` 支持用 `|` 分隔多个地址（逐个尝试），全部失败时降级为「不 timestamp」
+/// —— 签名本身仍然有效，只是证书过期后签名会失效。
+pub fn sign_exe_ex(
+    path: &Path,
+    pfx: &Path,
+    pass: &str,
+    name: &str,
+    tsa: &str,
+    alg: &str,
+) -> Result<(), String> {
+    let osslsc = osslsigncode().ok_or_else(|| "未找到 osslsigncode".to_string())?;
+    let alg = if alg == "sha1" { "sha1" } else { "sha256" };
+    let tsa_list: Vec<&str> = tsa
+        .split('|')
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .collect();
+
+    let attempt = |ts: Option<&str>| -> Result<(), String> {
+        let signed = path.with_extension("signed.exe");
         let _ = fs::remove_file(&signed);
-        return Err(format!("签名失败: {}", String::from_utf8_lossy(&o.stderr)));
+        let mut c = Command::new(&osslsc);
+        c.args(["sign", "-pkcs12"])
+            .arg(pfx)
+            .args(["-pass", pass, "-n", name, "-h", alg]);
+        if let Some(t) = ts {
+            c.args(["-ts", t]);
+        }
+        c.arg("-in").arg(path).arg("-out").arg(&signed);
+        let o = c.output().map_err(|e| e.to_string())?;
+        if !o.status.success() || !signed.exists() {
+            let _ = fs::remove_file(&signed);
+            return Err(format!("签名失败: {}", String::from_utf8_lossy(&o.stderr)));
+        }
+        fs::copy(&signed, path).map_err(|e| e.to_string())?;
+        let _ = fs::remove_file(&signed);
+        Ok(())
+    };
+
+    if tsa_list.is_empty() {
+        return attempt(None);
     }
-    fs::copy(&signed, path).map_err(|e| e.to_string())?;
-    let _ = fs::remove_file(&signed);
-    Ok(())
+    let mut last = String::new();
+    for t in &tsa_list {
+        match attempt(Some(t)) {
+            Ok(()) => return Ok(()),
+            Err(e) => last = e,
+        }
+    }
+    // 所有 TSA 都失败：降级为不带时间戳的签名
+    attempt(None).map_err(|e| format!("{last}; 无时间戳签名也失败: {e}"))
+}
+
+/// 签名校验结果：把「摘要是否对得上」与「证书链是否可信」分开。
+/// 自签名产物摘要正确但链不可信，应当算 warn 而不是 fail。
+#[derive(Clone, Debug)]
+pub struct SigCheck {
+    pub integrity: bool,
+    pub trusted: bool,
+    pub detail: String,
+}
+
+pub fn verify_signature(path: &Path) -> Result<SigCheck, String> {
+    let osslsc = osslsigncode().ok_or_else(|| "未找到 osslsigncode".to_string())?;
+    let o = Command::new(osslsc)
+        .args(["verify", "-in"])
+        .arg(path)
+        .output()
+        .map_err(|e| e.to_string())?;
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&o.stdout),
+        String::from_utf8_lossy(&o.stderr)
+    );
+    let grab = |key: &str| -> Option<String> {
+        text.lines()
+            .find(|l| l.contains(key))
+            .and_then(|l| l.split(':').nth(1))
+            .map(|v| v.trim().to_string())
+    };
+    let current = grab("Current message digest");
+    let calculated = grab("Calculated message digest");
+    let integrity = match (&current, &calculated) {
+        (Some(a), Some(b)) => a.eq_ignore_ascii_case(b) && !a.is_empty(),
+        _ => false,
+    };
+    let self_signed = text.contains("self-signed certificate")
+        || text.contains("Signing certificate chain verified")
+        || text.contains("PKCS7_verify error");
+    let trusted = !self_signed && !text.contains("Failed");
+    let detail = text
+        .lines()
+        .filter(|l| {
+            l.contains("Subject:")
+                || l.contains("message digest")
+                || l.contains("self-signed")
+                || l.contains("Signature verification")
+                || l.contains("Timestamp")
+        })
+        .take(8)
+        .collect::<Vec<_>>()
+        .join(" | ");
+    Ok(SigCheck {
+        integrity,
+        trusted,
+        detail: if detail.is_empty() {
+            text.lines().take(4).collect::<Vec<_>>().join(" | ")
+        } else {
+            detail
+        },
+    })
 }
 
 #[cfg(test)]

@@ -345,6 +345,16 @@
               <button class="ghost" id="insBtn">检查</button>
             </div>
           </div>
+          <div class="f"><span class="lab">动态验证（loader 链路，不执行载荷）</span>
+            <div class="row">
+              <select id="verifyBackend" style="max-width:130px">
+                <option value="wine">wine</option>
+                <option value="command">command</option>
+              </select>
+              <input id="verifyCmd" type="text" placeholder="command 模板：echo VERIFY_OK（{exe}）" />
+              <button class="ghost" id="verifyBtn">验证</button>
+            </div>
+          </div>
           <div id="insReport" class="insreport hidden">
             <div class="insscore"><span id="insScore">—</span><small>/100</small></div>
             <dl class="insmeta" id="insMeta"></dl>
@@ -458,6 +468,13 @@
                   <option value="rwx">RWX（自解密载荷）</option>
                 </select>
               </div>
+              <div class="f"><span class="lab">输出形态</span>
+                <select id="emit">
+                  <option value="exe">EXE（默认）</option>
+                  <option value="dll">DLL（侧载 / rundll32）</option>
+                  <option value="hta">HTA（脚本投递）</option>
+                </select>
+              </div>
             </section>
           </div>
 
@@ -484,8 +501,28 @@
                     <option value="direct">direct</option>
                     <option value="fiber">fiber</option>
                     <option value="callback">callback</option>
+                    <option value="auto">auto（运行期随机）</option>
                   </select>
                 </div>
+              </div>
+              <div class="g2">
+                <div class="f"><span class="lab">载荷加密</span>
+                  <select id="cipher">
+                    <option value="xor">XOR（默认）</option>
+                    <option value="chacha20">ChaCha20</option>
+                  </select>
+                </div>
+                <div class="f"><span class="lab">注入方式</span>
+                  <select id="inject">
+                    <option value="none">不注入（本进程）</option>
+                    <option value="remote">远程线程</option>
+                    <option value="apc">APC</option>
+                    <option value="earlybird">EarlyBird</option>
+                  </select>
+                </div>
+              </div>
+              <div class="f"><span class="lab">注入目标（留空 = explorer.exe）</span>
+                <input id="injectTarget" type="text" placeholder="explorer.exe" />
               </div>
               <small id="encWarn" class="warn hidden">⚠ 该编码形态在实测中被 360 查杀</small>
               <small id="modeWarn" class="warn hidden">⚠ fiber / callback 实测被 360 查杀，仅 direct 通过</small>
@@ -498,6 +535,8 @@
                 <label class="cb"><input type="checkbox" id="h_etw" /><b>etw</b> <span class="cbsub">屏蔽 EtwEventWrite</span></label>
                 <label class="cb"><input type="checkbox" id="h_indirect" /><b>indirect</b> <span class="cbsub">syscall 跳板来自 ntdll</span></label>
                 <label class="cb"><input type="checkbox" id="h_diskssn" /><b>diskssn</b> <span class="cbsub">从磁盘干净副本解析 SSN</span></label>
+                <label class="cb"><input type="checkbox" id="h_etwti" /><b>etwti</b> <span class="cbsub">屏蔽 ETW-TI 写入族</span></label>
+                <label class="cb"><input type="checkbox" id="h_amsi" /><b>amsi</b> <span class="cbsub">AmsiScanBuffer 返回失败</span></label>
                 <label class="cb"><input type="checkbox" id="h_stomp" /><b>stomp</b> <span class="cbsub">模块踩踏（写入白 DLL 的 .text）</span></label>
                 <div class="f hidden" id="stompRow"><span class="lab">踩踏目标</span>
                   <input id="stompDll" type="text" placeholder="winhttp.dll" />
@@ -530,6 +569,26 @@
               </div>
               <label class="cb"><input type="checkbox" id="h_res" checked /><b>完整资源伪装</b></label>
               <label class="cb"><input type="checkbox" id="h_sign" checked /><b>Authenticode 自签名</b></label>
+              <div class="g2">
+                <div class="f"><span class="lab">元数据预设</span>
+                  <select id="preset">
+                    <option value="">按图标推导</option>
+                    <option value="adobe">Adobe Acrobat</option>
+                    <option value="office">Microsoft Word</option>
+                    <option value="chrome">Google Chrome</option>
+                    <option value="edge">Microsoft Edge</option>
+                    <option value="notepad">Notepad</option>
+                    <option value="7zip">7-Zip</option>
+                    <option value="vscode">VS Code</option>
+                  </select>
+                </div>
+                <div class="f"><span class="lab">清单提权</span>
+                  <select id="manifest">
+                    <option value="">asInvoker</option>
+                    <option value="requireAdministrator">requireAdministrator</option>
+                  </select>
+                </div>
+              </div>
               <div class="f"><span class="lab">证书主题（留空自动推导）</span>
                 <input id="certSubj" type="text" placeholder="/C=US/O=…/CN=…" /></div>
             </section>

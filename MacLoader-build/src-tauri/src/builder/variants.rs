@@ -71,63 +71,115 @@ pub struct VariantRow {
 }
 
 /// 跑完整个矩阵。progress 回调用于 GUI 实时显示（CLI 下传 noop）。
-pub fn run<F: Fn(usize, usize, &VariantRow)>(
+///
+/// v1.4：固定 4 个 worker 并行编译。每个变体开始前用
+/// `rng::fork_for(label)` 重新播种 **当前线程**，所以：
+/// - 同种子 + 同变体，串行/并行的产物哈希完全一致；
+/// - 不同变体不会互相偷随机数（旧实现是全局 atomic，并行会串流）。
+pub fn run<F: Fn(usize, usize, &VariantRow) + Sync>(
     base: &GenOpts,
     progress: F,
 ) -> Vec<VariantRow> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Mutex;
+
     let all = variants();
     let total = all.len();
-    let mut rows = Vec::new();
+    let next = AtomicUsize::new(0);
+    let slots: Mutex<Vec<Option<VariantRow>>> = Mutex::new(vec![None; total]);
 
-    for (i, v) in all.iter().enumerate() {
-        let mut o = base.clone();
-        (v.apply)(&mut o);
+    let workers = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4)
+        .clamp(2, 4)
+        .min(total.max(1));
 
-        let stem = crate::builder::variants::stem_of(&base.out_name);
-        o.out_name = format!("{stem}_{}.exe", v.suffix);
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            scope.spawn(|| loop {
+                let i = next.fetch_add(1, Ordering::Relaxed);
+                if i >= total {
+                    break;
+                }
+                let v = &all[i];
+                // 每个变体独立的确定性随机流
+                crate::builder::rng::fork_for(&format!("{}:{}", base.out_name, v.suffix));
 
-        // 互斥项单独跳过并说明，不算错误
-        let stomp = o.harden.iter().any(|h| h == "stomp");
-        if stomp && o.protect != "rx" {
-            let row = VariantRow {
-                suffix: v.suffix.into(),
-                desc: v.desc.into(),
-                ok: false,
-                size: 0,
-                sha256: String::new(),
-                output: String::new(),
-                error: "与 stomp 互斥，已跳过".into(),
-            };
-            progress(i + 1, total, &row);
-            rows.push(row);
-            continue;
+                let mut o = base.clone();
+                (v.apply)(&mut o);
+                let stem = stem_of(&base.out_name);
+                o.out_name = format!("{stem}_{}.exe", v.suffix);
+
+                let stomp = o.harden.iter().any(|h| h == "stomp");
+                let row = if stomp && o.protect != "rx" {
+                    VariantRow {
+                        suffix: v.suffix.into(),
+                        desc: v.desc.into(),
+                        ok: false,
+                        size: 0,
+                        sha256: String::new(),
+                        output: String::new(),
+                        error: "与 stomp 互斥，已跳过".into(),
+                    }
+                } else {
+                    let r = generate(&o);
+                    let error = if r.ok {
+                        String::new()
+                    } else {
+                        let e = r
+                            .log
+                            .lines()
+                            .filter(|l| l.contains("[ERROR]"))
+                            .last()
+                            .unwrap_or("(无详情)")
+                            .trim_start_matches("[ERROR] ")
+                            .to_string();
+                        // 失败的配置也要留痕：它同样能说明「这组参数不可用」。
+                        let _ = crate::builder::experiments::append(
+                            &crate::builder::experiments::Record {
+                                ts: std::time::SystemTime::now()
+                                    .duration_since(std::time::UNIX_EPOCH)
+                                    .map(|d| d.as_secs() as i64)
+                                    .unwrap_or(0),
+                                kind: "build".into(),
+                                label: o.out_name.clone(),
+                                sha256: String::new(),
+                                size: 0,
+                                score: None,
+                                verify_ok: None,
+                                verify_backend: String::new(),
+                                seed: crate::builder::rng::configured_seed(),
+                                opts: serde_json::to_value(&o)
+                                    .unwrap_or(serde_json::Value::Null),
+                                note: e.clone(),
+                            },
+                        );
+                        e
+                    };
+                    VariantRow {
+                        suffix: v.suffix.into(),
+                        desc: v.desc.into(),
+                        ok: r.ok,
+                        size: r.size,
+                        sha256: r.sha256,
+                        output: r.output,
+                        error,
+                    }
+                };
+                progress(i + 1, total, &row);
+                if let Ok(mut g) = slots.lock() {
+                    g[i] = Some(row);
+                }
+            });
         }
+    });
 
-        let r = generate(&o);
-        let error = if r.ok {
-            String::new()
-        } else {
-            r.log
-                .lines()
-                .filter(|l| l.contains("[ERROR]"))
-                .last()
-                .unwrap_or("(无详情)")
-                .trim_start_matches("[ERROR] ")
-                .to_string()
-        };
-        let row = VariantRow {
-            suffix: v.suffix.into(),
-            desc: v.desc.into(),
-            ok: r.ok,
-            size: r.size,
-            sha256: r.sha256,
-            output: r.output,
-            error,
-        };
-        progress(i + 1, total, &row);
-        rows.push(row);
-    }
-    rows
+    slots
+        .into_inner()
+        .unwrap_or_else(|e| e.into_inner())
+        .into_iter()
+        .flatten()
+        .collect()
 }
 
 /* ============================ Webshell 变体矩阵 ============================ */

@@ -19,7 +19,10 @@
 //! | [`inspect`] | 产物静态自审 |
 //! | [`profile`] | 配置持久化（保存/加载/上次配置） |
 
+pub mod convert;
+pub mod emit;
 pub mod encode;
+pub mod experiments;
 pub mod generate;
 pub mod hash;
 pub mod inspect;
@@ -32,6 +35,7 @@ pub mod rng;
 pub mod sign;
 pub mod tools;
 pub mod variants;
+pub mod verify;
 pub mod webshell;
 pub mod wrap;
 
@@ -57,10 +61,13 @@ pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /* ============================ 生成选项 ============================ */
 
-#[derive(Deserialize, Clone, Serialize, Default)]
+#[derive(Deserialize, Clone, Serialize)]
 pub struct GenOpts {
+    #[serde(default)]
     pub payload: String,
+    #[serde(default)]
     pub out_dir: String,
+    #[serde(default)]
     pub out_name: String,
     #[serde(default = "d_arch")]
     pub arch: String,
@@ -106,6 +113,94 @@ pub struct GenOpts {
     pub protect: String, // rx（默认）| rwx | auto
     #[serde(default)]
     pub anti_strict: bool, // 反分析遇可疑环境时退出（而非仅记录）
+
+    /* ---------- v1.4 新增：资源预设 / 输出形态 / 加密 / 注入 / 证书 ---------- */
+    /// 资源元数据预设：adobe | office | chrome | notepad | edge | ""（按图标推导）
+    #[serde(default)]
+    pub preset: String,
+    /// manifest 提权级别：asInvoker | requireAdministrator | ""
+    #[serde(default)]
+    pub manifest: String,
+    /// exe（默认）| dll | hta
+    #[serde(default = "d_emit")]
+    pub emit: String,
+    /// xor（默认）| chacha20
+    #[serde(default = "d_cipher")]
+    pub cipher: String,
+    /// none（默认）| remote | apc | earlybird
+    #[serde(default = "d_inject")]
+    pub inject: String,
+    /// 注入目标进程（remote 用），默认 explorer.exe
+    #[serde(default)]
+    pub inject_target: String,
+    /// 外部签名证书 .pfx/.p12；非空时不再自签名
+    #[serde(default)]
+    pub pfx: String,
+    #[serde(default)]
+    pub pfx_pass: String,
+    /// 签名摘要算法：sha256（默认）| sha1
+    #[serde(default = "d_sign_alg")]
+    pub sign_alg: String,
+    /// 自审用的 YARA 规则目录（为空则不跑 YARA）
+    #[serde(default)]
+    pub yara_dir: String,
+    /* ---------- 动态验证（生成后可立即实测） ---------- */
+    #[serde(default)]
+    pub verify_backend: String,
+    #[serde(default)]
+    pub verify_cmd: String,
+    #[serde(default = "d_verify_timeout")]
+    pub verify_timeout: u64,
+}
+
+impl Default for GenOpts {
+    /// 与 serde 的默认值逐字段对齐。
+    ///
+    /// 不能用 `#[derive(Default)]`：它会把 `arch` 变成空串、`obfuscate` 变成 false、
+    /// `verify_timeout` 变成 0 —— 而 `{}` 反序列化出来的却是 x64/chunk/true/30000。
+    /// 两套默认值一旦漂移，测试里写 `..Default::default()` 就会静默构建出非法配置，
+    /// 所以这里手写一份，并用 `default_matches_serde` 测试钉住两者一致。
+    fn default() -> Self {
+        Self {
+            payload: String::new(),
+            out_dir: String::new(),
+            out_name: String::new(),
+            arch: d_arch(),
+            encoding: d_enc(),
+            obfuscate: d_true(),
+            mode: d_mode(),
+            console: false,
+            xor_key: None,
+            load_mode: d_load(),
+            remote_url: String::new(),
+            time_mode: d_time(),
+            time_value: d_timeval(),
+            harden: Vec::new(),
+            stomp_dll: String::new(),
+            show_errors: d_true(),
+            icon: d_icon(),
+            res_full: d_true(),
+            decoy: String::new(),
+            sign: d_true(),
+            tsa_url: d_tsa(),
+            cert_subject: String::new(),
+            protect: d_prot(),
+            anti_strict: false,
+            preset: String::new(),
+            manifest: String::new(),
+            emit: d_emit(),
+            cipher: d_cipher(),
+            inject: d_inject(),
+            inject_target: String::new(),
+            pfx: String::new(),
+            pfx_pass: String::new(),
+            sign_alg: d_sign_alg(),
+            yara_dir: String::new(),
+            verify_backend: String::new(),
+            verify_cmd: String::new(),
+            verify_timeout: d_verify_timeout(),
+        }
+    }
 }
 
 pub fn d_arch() -> String {
@@ -137,6 +232,21 @@ pub fn d_tsa() -> String {
 }
 pub fn d_prot() -> String {
     "rx".into()
+}
+pub fn d_emit() -> String {
+    "exe".into()
+}
+pub fn d_cipher() -> String {
+    "xor".into()
+}
+pub fn d_inject() -> String {
+    "none".into()
+}
+pub fn d_sign_alg() -> String {
+    "sha256".into()
+}
+pub fn d_verify_timeout() -> u64 {
+    30_000
 }
 
 /* ============================ 返回值 ============================ */
@@ -180,14 +290,22 @@ pub struct FileItem {
 
 pub const ARCH_VALUES: &[&str] = &["x64", "x86"];
 pub const ENC_VALUES: &[&str] = &["auto", "uuid", "b64", "b32", "chunk", "chunk_r", "raw"];
-pub const MODE_VALUES: &[&str] = &["direct", "fiber", "callback"];
+pub const MODE_VALUES: &[&str] = &["direct", "fiber", "callback", "auto"];
 pub const LOAD_VALUES: &[&str] = &["embed", "remote"];
 pub const TIME_VALUES: &[&str] = &["none", "custom", "random"];
 pub const PROT_VALUES: &[&str] = &["rx", "rwx", "auto"];
 // diskssn: 内存 ntdll 被 hook 时改从磁盘干净副本解析 SSN。
 // 注意：与 unhook/etw/indirect/stomp 一样，实测在 360 环境下有触发风险，
 // 保持默认关闭（需显式 --harden diskssn 才启用）。
-pub const HARDEN_VALUES: &[&str] = &["unhook", "etw", "indirect", "stomp", "diskssn"];
+pub const HARDEN_VALUES: &[&str] = &["unhook", "etw", "indirect", "stomp", "diskssn", "etwti", "amsi"];
+pub const EMIT_VALUES: &[&str] = &["exe", "dll", "hta"];
+pub const CIPHER_VALUES: &[&str] = &["xor", "chacha20"];
+pub const INJECT_VALUES: &[&str] = &["none", "remote", "apc", "earlybird"];
+pub const SIGN_ALG_VALUES: &[&str] = &["sha256", "sha1"];
+pub const MANIFEST_VALUES: &[&str] = &["", "asInvoker", "requireAdministrator"];
+pub const PRESET_VALUES: &[&str] = &[
+    "", "adobe", "office", "chrome", "edge", "notepad", "7zip", "vscode",
+];
 
 /// 校验所有枚举字段。返回第一个非法项的可读描述。
 pub fn validate(opts: &GenOpts) -> Result<(), String> {
@@ -198,8 +316,18 @@ pub fn validate(opts: &GenOpts) -> Result<(), String> {
         ("load_mode", &opts.load_mode, LOAD_VALUES),
         ("time_mode", &opts.time_mode, TIME_VALUES),
         ("protect", &opts.protect, PROT_VALUES),
+        ("emit", &opts.emit, EMIT_VALUES),
+        ("cipher", &opts.cipher, CIPHER_VALUES),
+        ("inject", &opts.inject, INJECT_VALUES),
+        ("sign_alg", &opts.sign_alg, SIGN_ALG_VALUES),
+        ("preset", &opts.preset, PRESET_VALUES),
+        ("manifest", &opts.manifest, MANIFEST_VALUES),
     ];
     for (f, v, allowed) in all {
+        // 新增字段允许空串（= 用默认值），保证旧配置方案/测试字面量仍能通过。
+        if v.is_empty() && matches!(f, "emit" | "cipher" | "inject" | "sign_alg") {
+            continue;
+        }
         if !allowed.iter().any(|a| a == v) {
             return Err(format!("{f} 的值无效: {v} (允许: {})", allowed.join("|")));
         }
@@ -290,5 +418,23 @@ mod tests {
             seen.push(*n);
             assert!(b.len() > 64, "图标 {n} 体积异常: {} bytes", b.len());
         }
+    }
+}
+
+#[cfg(test)]
+mod default_tests {
+    use super::GenOpts;
+
+    /// `GenOpts::default()` 必须与 `{}` 反序列化的结果逐字段一致。
+    /// 加了新字段却忘了补 Default，这条会立刻红。
+    #[test]
+    fn default_matches_serde() {
+        let from_json: GenOpts = serde_json::from_str("{}").expect("空对象应能反序列化");
+        let manual = GenOpts::default();
+        assert_eq!(
+            serde_json::to_value(&from_json).unwrap(),
+            serde_json::to_value(&manual).unwrap(),
+            "Default 与 serde 默认值漂移"
+        );
     }
 }
