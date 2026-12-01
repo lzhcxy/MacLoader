@@ -1,7 +1,6 @@
 /* ==========================================================================
    shell.js —— 外壳交互：视图路由 / 预设分段控件 / 边栏收起 / 日志抽屉同步
-   视图：c2（构建） · matrix（变体矩阵） · ws（Webshell） · inspect（自审）
-        · settings · about
+   视图：c2（构建） · settings（设置） · about（关于）
    ========================================================================== */
 (function () {
   const $ = (s, r = document) => r.querySelector(s);
@@ -10,10 +9,11 @@
   const title = $("#viewTitle");
   const badge = $("#viewBadge");
   const navItems = $$(".navitem");
-  const VIEWS = ["c2", "matrix", "ws", "inspect", "settings", "about"];
+  // 只保留构建、设置、关于三个视图（其余页面已按需求移除）
+  const VIEWS = ["c2", "settings", "about"];
 
   /* 每个视图在顶栏显示的主按钮（其余隐藏） */
-  const ACTIONS = { c2: "genBtn", matrix: "mxBtn", ws: "wsBtn" };
+  const ACTIONS = { c2: "genBtn" };
 
   function setView(view) {
     VIEWS.forEach((v) => document.body.classList.toggle("view-" + v, v === view));
@@ -46,18 +46,29 @@
 
   navItems.forEach((b) => b.addEventListener("click", () => setView(b.dataset.view)));
 
-  /* ---------- 分段控件 → 派发到隐藏的 #preset ---------- */
-  const preset = $("#preset");
+  /* ---------- 分段控件 → 直接套用预设 ---------- */
+  //
+  /* 旧实现把 key 写进隐藏的 #preset <select> 再派发 change 事件。
+     但页面上还有一个同 id 的「元数据预设」下拉排在它前面，
+     querySelector 每次命中的都是后者 —— 写进去的值不在选项里 → value 变空串
+     → change 处理器拿到 "" → applyPreset 提前 return。
+     结果：5 个预设按钮只换高亮和文案，配置一点没变。
+     现在直接调用业务函数，不再经过 DOM。 */
   const segWrap = $("#segPreset");
-  if (preset && segWrap) {
+  if (segWrap) {
     segWrap.addEventListener("click", (e) => {
       const seg = e.target.closest(".seg");
       if (!seg) return;
       $$(".seg", segWrap).forEach((s) => s.classList.toggle("active", s === seg));
-      preset.value = seg.dataset.preset;
-      preset.dispatchEvent(new Event("change")); // 触发原 applyPreset
-      $("#segHint span").textContent =
-        seg.dataset.preset === "" ? "实测通过组合，一键套用" : `已套用「${seg.textContent}」预设`;
+      const key = seg.dataset.preset || "";
+      if (typeof applyPreset === "function") applyPreset(key);
+      const hint = $("#segHint span");
+      if (hint) {
+        hint.textContent =
+          key === ""
+            ? "实测通过组合，一键套用"
+            : `已套用「${seg.textContent.trim()}」预设`;
+      }
     });
   }
 
@@ -116,10 +127,8 @@
   applyTheme();
 
   /* ---------- 预览锚点 ---------- */
+  // 已移除的视图不再响应哈希锚点，避免落在空白页
   const anchors = {
-    "#ws": "ws",
-    "#matrix": "matrix",
-    "#inspect": "inspect",
     "#settings": "settings",
     "#about": "about",
   };

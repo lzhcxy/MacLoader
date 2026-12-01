@@ -6,9 +6,9 @@
 //! 产物哈希不同，无法判断某个变体被杀到底是因为配置项，还是纯粹运气。
 //! 做对照实验前必须先固定种子。
 //!
-//! v1.4 起状态改为 **thread-local**：变体矩阵可以并行编译，每个 worker
-//! 线程有独立的随机流；`fork_for(label)` 用标签派生确定性种子，保证
-//! 「同种子 + 同变体」在串行/并行下产出完全一致。
+//! v1.4 起状态改为 **thread-local**：多个 worker 并行编译时，每个线程有独立
+//! 随机流，互不干扰；跨进程复现由 `MACLOADER_SEED` 保证（见 e2e 的
+//! `seed_is_reproducible_across_processes`）。
 
 use std::cell::Cell;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -52,56 +52,15 @@ fn init_value() -> u64 {
     }
 }
 
-/// 显式重置当前线程的随机流。
+/// 显式重置当前线程的随机流（单元测试用；矩阵移除后无生产调用点）。
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn reset(seed: u64) {
     STATE.with(|s| s.set(if seed == 0 { GOLDEN } else { seed }));
-}
-
-/// 用标签派生一个确定性种子。
-///
-/// - 固定了 `MACLOADER_SEED`：`base ^ fnv1a(label)`，跨进程/跨并行稳定；
-/// - 未固定：时间 + pid + 标签哈希，保证不同变体不会拿到同一串随机数。
-pub fn seed_for(label: &str) -> u64 {
-    let h = fnv1a(label.as_bytes());
-    match configured_seed() {
-        Some(base) => derive_seed(base, label),
-        None => {
-            let now = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map(|d| d.as_nanos() as u64)
-                .unwrap_or(GOLDEN);
-            (now ^ (std::process::id() as u64).wrapping_mul(0x9E37_79B9) ^ h) | 1
-        }
-    }
-}
-
-/// 在当前线程的随机流上按标签重新播种。矩阵/批处理每次构建前调用。
-pub fn fork_for(label: &str) -> u64 {
-    let s = seed_for(label);
-    reset(s);
-    s
-}
-
-/// 纯函数形式的种子派生：同 base + 同 label 恒定。
-pub fn derive_seed(base: u64, label: &str) -> u64 {
-    (base
-        .wrapping_mul(0x9E37_79B9_7F4A_7C15)
-        ^ fnv1a(label.as_bytes()))
-        | 1
 }
 
 /// 单调递增的构建序号（临时目录命名用）。
 pub fn next_call_seq() -> u64 {
     CALL_SEQ.fetch_add(1, Ordering::Relaxed)
-}
-
-fn fnv1a(data: &[u8]) -> u64 {
-    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    for &b in data {
-        h ^= b as u64;
-        h = h.wrapping_mul(0x0000_0100_0000_01b3);
-    }
-    h
 }
 
 pub fn rand_u64() -> u64 {
@@ -172,14 +131,6 @@ mod tests {
         assert_eq!(rand_below(0), 0);
     }
 
-    #[test]
-    fn derived_seed_is_deterministic_and_label_sensitive() {
-        // 固定 base 时必须可复现；不同标签必须分流。
-        assert_eq!(derive_seed(42, "enc_uuid"), derive_seed(42, "enc_uuid"));
-        assert_ne!(derive_seed(42, "enc_uuid"), derive_seed(42, "enc_b64"));
-        assert_ne!(derive_seed(42, "enc_uuid"), derive_seed(43, "enc_uuid"));
-        assert_eq!(derive_seed(42, "x") & 1, 1, "种子不能为 0");
-    }
 
     #[test]
     fn reset_replays_same_stream() {

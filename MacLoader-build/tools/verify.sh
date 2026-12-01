@@ -6,6 +6,9 @@
 #    (a) 那个文件已经不存在了;
 #    (b) 本源码树的前端相对参考产物做过布局修改, 逐字节复现不再是目标。
 #
+#  交叉编译产物: MACLOADER_TARGET=<triple> ./tools/verify.sh <app 路径>
+#  例: MACLOADER_TARGET=x86_64-pc-windows-gnu ./tools/verify.sh
+#
 #  现在校验的是「真正会出错的环节」:
 #    dist/ 里的前端资源是否被 tauri-codegen 原样嵌进了 .app。
 #  这条链路一旦出问题(比如 dist 里多了临时文件、或 codegen 缓存没刷新),
@@ -16,7 +19,15 @@ set -uo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 DIST="$ROOT/dist"
 APP="${1:-$ROOT/src-tauri/target/release/bundle/macos/MacLoader.app}"
-BIN="$APP/Contents/MacOS/macloader"
+# 两套打包路径的可执行文件名不同：
+#   cargo tauri build  → Contents/MacOS/macloader
+#   ./make_app.sh      → Contents/MacOS/MacLoader
+# 旧实现只认前者，用 make_app.sh 打的包会被误报「缺少可执行文件」。
+BIN=""
+for cand in MacLoader macloader; do
+  if [ -x "$APP/Contents/MacOS/$cand" ]; then BIN="$APP/Contents/MacOS/$cand"; break; fi
+done
+[ -n "$BIN" ] || BIN="$APP/Contents/MacOS/macloader"
 
 fail=0
 pass=0

@@ -1,15 +1,39 @@
 /* ==========================================================================
-   app.js —— 业务逻辑：C2 构建 / 变体矩阵 / Webshell / 产物自审 / 配置方案
+   app.js —— 业务逻辑：C2 构建 / 配置方案 / 配置中心
    纯外壳交互（视图路由、主题、边栏）在 shell.js
    ========================================================================== */
 const { invoke } = window.__TAURI__.core;
 
 const $ = (id) => document.getElementById(id);
+/* 视图被裁剪后，部分控件已不存在。统一用 on() 判空绑定：
+ * 一处元素缺失只跳过那一个绑定，不会让整个脚本中断（否则 C2 也无法构建）。 */
+const on = (id, ev, fn) => {
+  const el = $(id);
+  if (el) el.addEventListener(ev, fn);
+};
 const logEl = $("log");
 
+/* 路径分隔符：产物可能是 macOS 生成的，也可能来自 Windows 版 WinLoader。
+ * 旧实现全用 "/"，在 Windows 上 lastIndexOf("/") 返回 -1 →
+ * 目录被写成空串、结果显示整条路径。 */
+const dirOf = (p) => {
+  const i = Math.max(String(p).lastIndexOf("/"), String(p).lastIndexOf("\\"));
+  return i > 0 ? String(p).slice(0, i) : "";
+};
+const baseOf = (p) => {
+  const s = String(p);
+  const i = Math.max(s.lastIndexOf("/"), s.lastIndexOf("\\"));
+  return i >= 0 ? s.slice(i + 1) : s;
+};
+
 /* ---------- 日志着色 ---------- */
+// 注意：这里的输出会同时进文本与属性两个上下文，所以必须转义引号。
+// 旧实现只处理 & < >，方案名里出现 " 就能从 data-* 属性里逃逸出来。
 const esc = (s) =>
-  s.replace(/[&<>]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;" }[c]));
+  String(s).replace(
+    /[&<>"']/g,
+    (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c])
+  );
 
 function lineClass(line) {
   if (/\[(ERROR|FATAL)\]/.test(line)) return "lv-err";
@@ -40,7 +64,7 @@ function setLog(text) {
   logEl.scrollTop = logEl.scrollHeight;
 }
 
-$("clearLogBtn").addEventListener("click", () => setLog("日志已清空。"));
+on("clearLogBtn", "click", () => setLog("日志已清空。"));
 
 /* 右侧日志抽屉 展开/收起 */
 function setLogOpen(open) {
@@ -50,9 +74,9 @@ function setLogOpen(open) {
   $("drawerBtn").title = open ? "收起日志" : "编译日志";
   if (open && !wasOpen) logEl.scrollTop = logEl.scrollHeight;
 }
-$("drawerBtn").addEventListener("click", () =>
+on("drawerBtn", "click", () =>
   setLogOpen(!document.body.classList.contains("log-open")));
-$("toggleLogBtn").addEventListener("click", () => setLogOpen(false));
+on("toggleLogBtn", "click", () => setLogOpen(false));
 
 /* ---------- 环境自检 ---------- */
 const ENV_DEPS = [
@@ -108,10 +132,9 @@ document.querySelectorAll("[data-pick]").forEach((btn) => {
       $(target).value = p;
       if (target === "iconPath") setIcon(p, false);
       if (target === "decoyPath") setIcon("lib:pdf", true);
-      if (target === "insPath") runInspect(p);
       if (target === "payload" && ($("outDir").value === "" || $("outName").value === "loader.exe")) {
-        const dir = p.substring(0, p.lastIndexOf("/"));
-        if ($("outDir").value === "") $("outDir").value = dir;
+        const dir = dirOf(p);
+        if ($("outDir").value === "" && dir) $("outDir").value = dir;
       }
     }
   });
@@ -125,67 +148,52 @@ function parseKey(v) {
 }
 
 /* ---------- 条件显示 ---------- */
-$("loadMode").addEventListener("change", () => {
-  $("urlRow").classList.toggle("hidden", $("loadMode").value !== "remote");
+on("loadMode", "change", () => {
+  const v = $("loadMode").value;
+  $("urlRow").classList.toggle("hidden", v !== "remote");
+  $("localRow").classList.toggle("hidden", v !== "local");
+  $("netRow").classList.toggle("hidden", v !== "remote" && v !== "local");
 });
-$("timeMode").addEventListener("change", () => {
+on("timeMode", "change", () => {
   $("timeRow").classList.toggle("hidden", $("timeMode").value !== "custom");
 });
-$("wsKind").addEventListener("change", () => {
-  $("wsHexRow").classList.toggle("hidden", $("wsKind").value !== "shellcode");
-  // 换语言时同步可选载荷类型（ASP 不支持 shellcode；JSP 在 Linux 上要用 sh）
-  syncWsKindOptions();
-});
-
-/// 语言 → 该语言支持的载荷类型。
-/// ASP 经典：ChrW 受代码页影响，二进制不安全 → 不支持 shellcode
-/// JSP：Linux Tomcat 上没有 cmd.exe → 提供 sh
-function kindsFor(lang) {
-  if (lang === "asp") return ["exec", "cmd", "eval"];
-  if (lang === "jsp") return ["sh", "exec", "cmd", "eval", "shellcode"];
-  return ["exec", "cmd", "eval", "shellcode"];
+/// 免杀增强项：**从 DOM 现场取**，不再维护第二份清单。
+/// 旧实现是写死的 7 项表，而后端 HARDEN_VALUES 有 10 项 ——
+/// amsi_hwbp / etw_hwbp / antiext 三项 CLI 能用、GUI 永远勾不到，
+/// 且后端新增一项时这里不会报任何错。
+function hardenItems() {
+  return [...document.querySelectorAll(".hardengroup input[type=checkbox]")]
+    .filter((el) => el.id.startsWith("h_"))
+    .map((el) => [el.id, el.id.replace(/^h_/, "")]);
 }
-
-function syncWsKindOptions() {
-  const lang = $("wsLang").value;
-  const sel = $("wsKind");
-  const cur = sel.value;
-  const want = kindsFor(lang);
-  sel.innerHTML = "";
-  const LABEL = {
-    sh: "/bin/sh 命令回显（Linux Tomcat）",
-    exec: "命令执行（不回显）",
-    cmd: "命令回显（Windows cmd.exe）",
-    eval: "代码执行",
-    shellcode: "Shellcode（十六进制）",
-  };
-  for (const k of want) {
-    const o = document.createElement("option");
-    o.value = k;
-    o.textContent = LABEL[k] || k;
-    sel.appendChild(o);
-  }
-  // 尽量保住原选择，不支持就退回第一个
-  sel.value = want.includes(cur) ? cur : want[0];
-  $("wsHexRow").classList.toggle("hidden", sel.value !== "shellcode");
-}
-$("wsLang").addEventListener("change", syncWsKindOptions);
-syncWsKindOptions();
-
-/// 免杀增强项：与后端 HARDEN_VALUES 一一对应（unhook|etw|indirect|stomp|diskssn）。
-/// 之前这里是 `() => []` 的死桩 —— CLI 能用五项加固，GUI 却永远传空数组。
-const HARDEN_ITEMS = [
-  ["h_unhook", "unhook"],
-  ["h_etw", "etw"],
-  ["h_indirect", "indirect"],
-  ["h_diskssn", "diskssn"],
-  ["h_stomp", "stomp"],
-  ["h_etwti", "etwti"],
-  ["h_amsi", "amsi"],
-];
 
 function hardenList() {
-  return HARDEN_ITEMS.filter(([id]) => $(id) && $(id).checked).map(([, v]) => v);
+  return hardenItems()
+    .filter(([id]) => $(id) && $(id).checked)
+    .map(([, v]) => v);
+}
+
+/// 按后端返回的取值域补齐缺失的复选框：后端有、界面没有的项自动出现。
+/// 这样「新增一项加固」只需改 Rust 侧常量，界面自动跟上。
+function ensureHardenBoxes(values) {
+  const group = document.querySelector(".hardengroup");
+  if (!group || !Array.isArray(values)) return;
+  for (const v of values) {
+    if ($("h_" + v)) continue;
+    const label = document.createElement("label");
+    label.className = "cb";
+    const box = document.createElement("input");
+    box.type = "checkbox";
+    box.id = "h_" + v;
+    const b = document.createElement("b");
+    b.textContent = v;
+    label.append(box, b);
+    group.insertBefore(label, group.querySelector("#stompRow") || null);
+    box.addEventListener("change", () => {
+      syncStompWarn();
+      syncSummary();
+    });
+  }
 }
 
 /// stomp 与 protect=auto / rwx 互斥（后端 generate.rs 会拒绝），
@@ -197,18 +205,21 @@ function syncStompWarn() {
   if ($("stompWarn")) $("stompWarn").classList.toggle("hidden", !clash);
   return clash;
 }
-$("h_stomp").addEventListener("change", syncStompWarn);
-$("protect").addEventListener("change", syncStompWarn);
+on("h_stomp", "change", syncStompWarn);
+on("protect", "change", syncStompWarn);
 
 /// TSA 输入框已从界面移除（占位），签名时固定用这个值
 const DEFAULT_TSA = "http://tsa.wotrus.com";
 
 /* ---------- 实测预设 ---------- */
+// 四组预设全部来自 CS beacon 虚机实测上线的组合（2026-11-18）：
+//   std=chunk/direct/rx, b32, chunk_r, stomp（额外模块踩踏）。
+// 已移除实测失败的 prot_auto / prot_rwx / callback / raw。
 const PRESETS = {
-  std:       { encoding: "chunk", mode: "direct", protect: "rx",   obf: true, icon: "lib:notepad", res: true, anti: false },
-  b32:       { encoding: "b32",   mode: "direct", protect: "rx",   obf: true, icon: "lib:notepad", res: true, anti: false },
-  prot_auto: { encoding: "chunk", mode: "direct", protect: "auto", obf: true, icon: "lib:notepad", res: true, anti: false },
-  prot_rwx:  { encoding: "chunk", mode: "direct", protect: "rwx",  obf: true, icon: "lib:notepad", res: true, anti: false },
+  std:       { encoding: "chunk",    mode: "direct", protect: "rx", obf: true, icon: "lib:notepad", res: true, anti: false },
+  b32:       { encoding: "b32",      mode: "direct", protect: "rx", obf: true, icon: "lib:notepad", res: true, anti: false },
+  chunk_r:   { encoding: "chunk_r",  mode: "direct", protect: "rx", obf: true, icon: "lib:notepad", res: true, anti: false },
+  stomp:     { encoding: "chunk",    mode: "direct", protect: "rx", obf: true, icon: "lib:notepad", res: true, anti: false, harden: ["stomp"] },
 };
 
 function applyPreset(k) {
@@ -220,19 +231,27 @@ function applyPreset(k) {
   $("h_obf").checked = p.obf;
   $("h_res").checked = p.res;
   $("h_anti").checked = p.anti;
-  // 预设不指定增强项：全部复位，避免沿用上一轮的勾选把对照实验搞脏
-  for (const [id] of HARDEN_ITEMS) $(id).checked = false;
+  // 预设自带的增强项优先；未指定则全部复位，避免沿用上一轮勾选把对照实验搞脏
+  const wantHarden = Array.isArray(p.harden) ? p.harden : [];
+  for (const [id, v] of hardenItems()) $(id).checked = wantHarden.includes(v);
   $("stompDll").value = "";
   pickedIcon = p.icon;
   $("iconPath").value = "";
   syncIconUI();
   syncEncWarn();
   syncModeWarn();
+  syncProtWarn();
+  // 程序化改 .checked 不触发 change 事件：stomp 的行显隐与互斥告警必须手动同步，
+  // 否则选了 stomp 预设后 UI 仍显示「未开」，直到用户手动动一下 protect。
+  syncStompWarn();
   if (typeof syncSummary === "function") syncSummary();
 }
 
-const KILLED_ENC = ["b64", "uuid", "chunk_r", "raw", "auto"];
-const KILLED_MODE = ["fiber", "callback"];
+// CS beacon x64 虚机实测（2026-11-18）：raw / callback / protect=auto 上线失败。
+// b64 / uuid / chunk_r / fiber 实测成功，不再标红。
+const KILLED_ENC = ["raw"];
+const KILLED_MODE = ["callback"];
+const KILLED_PROT = ["auto", "rwx"];
 
 function syncEncWarn() {
   const w = $("encWarn");
@@ -242,10 +261,18 @@ function syncModeWarn() {
   const w = $("modeWarn");
   if (w) w.classList.toggle("hidden", !KILLED_MODE.includes($("mode").value));
 }
+function syncProtWarn() {
+  const w = $("protWarn");
+  if (w) w.classList.toggle("hidden", !KILLED_PROT.includes($("protect").value));
+}
 
-$("preset").addEventListener("change", () => applyPreset($("preset").value));
-$("encoding").addEventListener("change", syncEncWarn);
-$("mode").addEventListener("change", syncModeWarn);
+/* 注意：#preset 是**资源元数据预设**（adobe/office/...），它只是一个
+ * GenOpts 字段，与「实测预设」（std/b32/chunk_r/stomp 分段控件）无关。
+ * 旧实现把它的 change 绑到 applyPreset，于是换元数据时会静默调用一次
+ * 永远 return 的空转函数。实测预设由 shell.js 直接调 applyPreset。 */
+on("encoding", "change", syncEncWarn);
+on("mode", "change", syncModeWarn);
+on("protect", "change", syncProtWarn);
 
 /* ---------- 底部配置摘要 ---------- */
 const SUMMARY_FIELDS = [
@@ -270,7 +297,7 @@ function syncSummary() {
 }
 
 ["encoding", "mode", "protect", "h_res", "h_sign"]
-  .concat(HARDEN_ITEMS.map(([id]) => id))
+  .concat(hardenItems().map(([id]) => id))
   .forEach((id) => {
     const n = $(id);
     if (n) n.addEventListener("change", syncSummary);
@@ -303,12 +330,17 @@ async function buildIconGrid() {
     b.className = "iconitem";
     b.dataset.icon = "lib:" + n;
     b.title = n;
-    b.innerHTML = `<img src="icons/${n}.png" alt="${n}" />`;
+    // 文件名来自目录扫描（`list_icons`），属于外部数据：用 DOM API 而不是字符串拼接
+    const img = document.createElement("img");
+    img.src = "icons/" + encodeURIComponent(n) + ".png";
+    img.alt = n;
+    b.appendChild(img);
     b.addEventListener("click", () => setIcon("lib:" + n, true));
     grid.appendChild(b);
   }
-  grid.querySelector('[data-icon=""]').addEventListener("click", () => setIcon("", true));
-  $("iconPath").addEventListener("input", () => {
+  const noneBtn = grid.querySelector('[data-icon=""]');
+  if (noneBtn) noneBtn.addEventListener("click", () => setIcon("", true));
+  on("iconPath", "input", () => {
     const v = $("iconPath").value.trim();
     if (v) setIcon(v, false);
     else setIcon("", false);
@@ -318,49 +350,66 @@ async function buildIconGrid() {
 buildIconGrid();
 syncEncWarn();
 syncModeWarn();
+syncProtWarn();
 
 /* ---------- 收集当前配置 ---------- */
+/// 取控件值；控件被裁剪时返回空串而不是抛 TypeError。
+/// 旧实现的 collectOpts 直接取 8 个控件的 `.value`，任意一张卡片被裁掉，
+/// 「生成」按钮就变成一个只会抛异常的按钮。
+const val = (id) => {
+  const el = $(id);
+  return el ? String(el.value).trim() : "";
+};
+
 function collectOpts() {
   return {
-    payload: $("payload").value.trim(),
-    out_dir: $("outDir").value.trim(),
-    out_name: $("outName").value.trim(),
+    payload: val("payload"),
+    out_dir: val("outDir"),
+    out_name: val("outName"),
     arch: $("arch").value,
     encoding: $("encoding").value,
     mode: $("mode").value,
     console: $("console").value === "console",
-    xor_key: parseKey($("xorKey").value),
+    // GUI 不再提供 XOR 密钥输入（控件已删）；要固定密钥请用 CLI --key。
+    xor_key: null,
     load_mode: $("loadMode").value,
-    remote_url: $("remoteUrl").value.trim(),
+    remote_url: val("remoteUrl"),
     time_mode: $("timeMode").value,
-    time_value: $("timeValue").value,
+    time_value: $("timeValue") ? $("timeValue").value : "2024-11-15T08:30",
     harden: hardenList(),
-    stomp_dll: $("stompDll").value.trim(),
+    stomp_dll: val("stompDll"),
     anti_strict: !!$("h_anti") && $("h_anti").checked,
-    res_full: $("h_res").checked,
-    decoy: $("decoyPath").value.trim(),
-    sign: $("h_sign").checked,
+    guard_file: val("guardFile"),
+    guard_mode: $("guardMode") ? $("guardMode").value : "require",
+    anti_action: $("antiAction") ? $("antiAction").value : "off",
+    anti_threshold: $("antiThreshold") ? Number($("antiThreshold").value) || 60 : 60,
+    local_path: val("localPath"),
+    payload_hmac: !$("h_hmac") || $("h_hmac").checked,
+    beacon_delay_ms: $("beaconDelay") ? Number($("beaconDelay").value) || 0 : 0,
+    res_full: !!$("h_res") && $("h_res").checked,
+    decoy: $("decoyPath") ? $("decoyPath").value.trim() : "",
+    sign: !!$("h_sign") && $("h_sign").checked,
     tsa_url: DEFAULT_TSA,
     protect: $("protect").value,
-    obfuscate: $("h_obf").checked,
-    show_errors: $("h_msg").checked,
-    icon: pickedIcon,
-    cert_subject: $("certSubj").value.trim(),
+    obfuscate: !!$("h_obf") && $("h_obf").checked,
+    // 界面上没有「错误弹窗」开关（GUI 默认静默），保持与后端默认一致
+    show_errors: true,
+    icon: pickedIcon || "",
+    cert_subject: $("certSubj") ? $("certSubj").value.trim() : "",
     emit: $("emit") ? $("emit").value : "exe",
     cipher: $("cipher") ? $("cipher").value : "xor",
     inject: $("inject") ? $("inject").value : "none",
-    inject_target: $("injectTarget") ? $("injectTarget").value.trim() : "",
+    inject_target: val("injectTarget"),
     preset: $("preset") ? $("preset").value : "",
     manifest: $("manifest") ? $("manifest").value : "",
     sign_alg: "sha256",
     pfx: "",
     pfx_pass: "",
-    yara_dir: "",
   };
 }
 
 /* ---------- 生成 exe ---------- */
-$("genBtn").addEventListener("click", async () => {
+on("genBtn", "click", async () => {
   const opts = collectOpts();
   if (!opts.payload) {
     setLog("[ERROR] 请先选择 payload 文件");
@@ -368,6 +417,10 @@ $("genBtn").addEventListener("click", async () => {
   }
   if (opts.load_mode === "remote" && !opts.remote_url) {
     setLog("[ERROR] 远程模式必须填写载荷 URL");
+    return;
+  }
+  if (opts.load_mode === "local" && !opts.local_path) {
+    setLog("[ERROR] 分离加载模式必须填写外置载荷路径");
     return;
   }
   if (opts.time_mode === "custom" && !opts.time_value) {
@@ -396,15 +449,16 @@ $("genBtn").addEventListener("click", async () => {
     if (r.ok) {
       res.className = "result ok";
       let extra = "";
-      if (r.payload_file) extra += ` ｜ 待上传载荷: ${r.payload_file.split("/").pop()}`;
+      if (r.payload_file) extra += ` ｜ 待上传载荷: ${baseOf(r.payload_file)}`;
       if (r.time_ts) extra += " ｜ 时间戳已改写";
-      res.textContent = `✔ 生成成功: ${r.output.split("/").pop()}  (${r.size} bytes, key=0x${r.key
+      res.textContent = `✔ 生成成功: ${baseOf(r.output)}  (${r.size} bytes, key=0x${r.key
         .toString(16)
         .padStart(2, "0")}${r.uuid_count ? ", UUID×" + r.uuid_count : ""})${extra}`;
-      $("listDir").value = r.output.substring(0, r.output.lastIndexOf("/"));
-      refreshList();
-      // 生成完顺手把自审页的路径填好，用户切过去就能看
-      $("insPath").value = r.output;
+      const outDir = dirOf(r.output);
+      if (outDir) {
+        $("listDir").value = outDir;
+        refreshList();
+      }
     } else {
       res.className = "result bad";
       res.textContent = "✘ 生成失败，详见日志";
@@ -418,400 +472,6 @@ $("genBtn").addEventListener("click", async () => {
     btn.textContent = "生成 exe";
   }
 });
-
-/* ==========================================================================
-   变体矩阵
-   ========================================================================== */
-let mxRows = [];
-
-$("mxUseCurrent").addEventListener("click", () => {
-  const o = collectOpts();
-  $("mxBase").textContent =
-    `enc=${o.encoding} · mode=${o.mode} · protect=${o.protect} · ` +
-    `obf=${o.obfuscate ? "开" : "关"} · icon=${o.icon || "(无)"} · res=${o.res_full ? "开" : "关"}`;
-  // 顺带把 C2 页的 payload / 输出目录带过来，方便直接开跑
-  if (o.payload && !$("mxPayload").value) $("mxPayload").value = o.payload;
-  if (o.out_dir && !$("mxDir").value) $("mxDir").value = o.out_dir;
-});
-
-/// 矩阵用的 opts：优先用矩阵页自己的 payload / 输出目录
-function collectMatrixOpts() {
-  const o = collectOpts();
-  const p = $("mxPayload").value.trim();
-  const d = $("mxDir").value.trim();
-  if (p) o.payload = p;
-  if (d) o.out_dir = d;
-  return o;
-}
-
-function renderMatrix() {
-  const tb = document.querySelector("#mxTable tbody");
-  tb.innerHTML = "";
-  const okN = mxRows.filter((r) => r.ok).length;
-  $("mxCount").textContent = mxRows.length ? `${okN}/${mxRows.length} 成功` : "";
-  $("mxEmpty").classList.toggle("hidden", mxRows.length > 0);
-
-  for (const r of mxRows) {
-    const tr = document.createElement("tr");
-    if (!r.ok) tr.className = "mxfail";
-    tr.innerHTML = `
-      <td class="mxsuffix mono">${esc(r.suffix)}</td>
-      <td class="mxdesc">${esc(r.desc)}</td>
-      <td>${r.ok ? fmtSize(r.size) : "—"}</td>
-      <td class="mono mxsha" title="${esc(r.sha256)}">${r.sha256 ? esc(r.sha256.slice(0, 10)) : "—"}</td>
-      <td><input class="mxv" data-k="360" /></td>
-      <td><input class="mxv" data-k="huorong" /></td>
-      <td><input class="mxv" data-k="defender" /></td>
-      <td class="act"><button class="ghost sm">显示</button></td>`;
-    tr.querySelector("button").addEventListener("click", () => {
-      if (r.output) invoke("reveal", { path: r.output });
-      else setLog(`[矩阵] ${r.suffix}: ${r.error}`);
-    });
-    tb.appendChild(tr);
-  }
-}
-
-$("mxBtn").addEventListener("click", async () => {
-  const opts = collectMatrixOpts();
-  if (!opts.payload) {
-    setLog("[ERROR] 矩阵需要 payload，请在本页选择或点「沿用当前 C2 配置」");
-    setLogOpen(true);
-    return;
-  }
-  const btn = $("mxBtn");
-  btn.disabled = true;
-  btn.textContent = "生成中…";
-  $("mxProg").classList.remove("hidden");
-  mxRows = [];
-  renderMatrix();
-
-  try {
-    const rows = await invoke("run_matrix", { opts });
-    mxRows = rows || [];
-    renderMatrix();
-    setLog(
-      `[矩阵] 完成 ${mxRows.filter((r) => r.ok).length}/${mxRows.length}\n` +
-        mxRows.map((r) => `  ${r.ok ? "OK  " : "失败"} ${r.suffix.padEnd(14)} ${r.error || r.size + " bytes"}`).join("\n")
-    );
-    setLogOpen(true);
-    $("listDir").value = opts.out_dir || ".";
-    refreshList();
-  } catch (err) {
-    setLog("[ERROR] 矩阵生成失败: " + err);
-    setLogOpen(true);
-  } finally {
-    btn.disabled = false;
-    btn.textContent = "生成矩阵";
-    $("mxProg").classList.add("hidden");
-  }
-});
-
-// Rust 侧进度事件
-if (window.__TAURI__.event && window.__TAURI__.event.listen) {
-  window.__TAURI__.event.listen("matrix-progress", (e) => {
-    const p = e.payload || {};
-    if (p.phase === "row" && p.row) {
-      $("mxStatus").textContent = `正在生成 ${p.row.suffix}（${p.step}/${p.total}）`;
-      $("mxBar").style.width = (p.step / p.total) * 100 + "%";
-      mxRows = mxRows.filter((r) => r.suffix !== p.row.suffix).concat(p.row);
-      renderMatrix();
-    } else if (p.phase === "done") {
-      $("mxBar").style.width = "100%";
-      $("mxStatus").textContent = "全部完成";
-    }
-  });
-}
-
-/* ==========================================================================
-   Webshell 工作模式：生成新 / 混淆已有脚本
-   ========================================================================== */
-let wsMode = "gen";
-
-function setWsMode(m) {
-  wsMode = m;
-  document.querySelectorAll("[data-wsmode]").forEach((b) =>
-    b.classList.toggle("active", b.dataset.wsmode === m));
-  $("wsPaneGen").classList.toggle("hidden", m !== "gen");
-  $("wsPaneWrap").classList.toggle("hidden", m !== "wrap");
-  // 顶栏按钮与提示文案跟着变
-  $("wsBtn").textContent = m === "wrap" ? "开始混淆" : "生成 webshell";
-  const h = $("wsModeHint");
-  if (h) h.textContent = m === "wrap"
-    ? "混淆你自己的脚本，保持原有功能不变"
-    : "从零生成一个 webshell";
-  syncWrapNote();
-}
-document.querySelectorAll("[data-wsmode]").forEach((b) => {
-  b.addEventListener("click", () => setWsMode(b.dataset.wsmode));
-});
-
-/// 「整体编码」只有 PHP 支持（其它语言没有运行时 eval）
-function wrapWholeSupported(lang) {
-  return lang === "php";
-}
-
-function syncWrapNote() {
-  const lang = $("wrapLang").value;
-  const ok = wrapWholeSupported(lang);
-  $("wrapWhole").disabled = !ok;
-  const note = $("wrapNote");
-  if (ok) {
-    note.className = "wsnote";
-    note.textContent = "PHP 支持整体编码：原文会被编码后运行时 eval，文件里看不到原始代码。";
-  } else {
-    note.className = "wsnote warn";
-    note.textContent =
-      "该语言不支持整体编码（无运行时 eval），将降级为「字符串变换」：" +
-      "剥离注释 + 插入垃圾代码 + 混淆字符串字面量，语义与功能完全不变。";
-  }
-}
-$("wrapLang").addEventListener("change", syncWrapNote);
-syncWrapNote();
-
-/* ==========================================================================
-   矩阵子页切换（C2 / Webshell）
-   ========================================================================== */
-document.querySelectorAll(".mxtab").forEach((b) => {
-  b.addEventListener("click", () => {
-    document.querySelectorAll(".mxtab").forEach((x) => x.classList.toggle("active", x === b));
-    const ws = b.dataset.mx === "ws";
-    $("mxPaneC2").classList.toggle("hidden", ws);
-    $("mxPaneWs").classList.toggle("hidden", !ws);
-  });
-});
-
-/* ==========================================================================
-   Webshell 矩阵
-   ========================================================================== */
-let mxWsRows = [];
-
-function renderWsMatrix() {
-  const tb = document.querySelector("#mxWsTable tbody");
-  tb.innerHTML = "";
-  const okN = mxWsRows.filter((r) => r.ok).length;
-  $("mxWsCount").textContent = mxWsRows.length ? `${okN}/${mxWsRows.length} 成功` : "";
-  $("mxWsEmpty").classList.toggle("hidden", mxWsRows.length > 0);
-  for (const r of mxWsRows) {
-    const tr = document.createElement("tr");
-    if (!r.ok) tr.className = "mxfail";
-    tr.innerHTML = `
-      <td class="mxsuffix mono">${esc(r.suffix)}</td>
-      <td class="mxdesc">${esc(r.desc)}</td>
-      <td>${r.ok ? r.size + " B" : "—"}</td>
-      <td class="mono mxsha" title="${esc(r.sha256)}">${r.sha256 ? esc(r.sha256.slice(0, 10)) : "—"}</td>
-      <td><input class="mxv" data-k="360" /></td>
-      <td><input class="mxv" data-k="huorong" /></td>
-      <td><input class="mxv" data-k="defender" /></td>
-      <td class="act"><button class="ghost sm">显示</button></td>`;
-    tr.querySelector("button").addEventListener("click", () => {
-      if (r.output) invoke("reveal", { path: r.output });
-      else setLog(`[矩阵] ${r.suffix}: ${r.error}`);
-    });
-    tb.appendChild(tr);
-  }
-}
-
-$("mxWsBtn").addEventListener("click", async () => {
-  const opts = {
-    lang: $("mxWsLang").value,
-    password: $("wsPassword").value.trim() || "pass",
-    payloadKind: $("wsKind").value,
-    rawHex: $("wsHex").value.trim(),
-    encodes: [...document.querySelectorAll("#wsEncChain input:checked")].map((i) => i.value),
-    renameVars: $("wsRename").checked,
-    junk: $("wsJunk").checked,
-    splitStrings: $("wsSplit").checked,
-    outDir: $("mxWsDir").value.trim(),
-    outName: "wsmx",
-  };
-  const btn = $("mxWsBtn");
-  btn.disabled = true;
-  btn.textContent = "生成中…";
-  mxWsRows = [];
-  renderWsMatrix();
-  try {
-    const rows = await invoke("ws_matrix", { opts });
-    mxWsRows = rows || [];
-    renderWsMatrix();
-    setLog(
-      `[WS矩阵] 完成 ${mxWsRows.filter((r) => r.ok).length}/${mxWsRows.length}\n` +
-        mxWsRows.map((r) => `  ${r.ok ? "OK  " : "失败"} ${r.suffix.padEnd(14)} ${r.error || r.size + " B"}  ${r.output.split("/").pop()}`).join("\n")
-    );
-    setLogOpen(true);
-  } catch (err) {
-    setLog("[ERROR] Webshell 矩阵失败: " + err);
-    setLogOpen(true);
-  } finally {
-    btn.disabled = false;
-    btn.textContent = "生成 Webshell 矩阵";
-  }
-});
-
-/* ==========================================================================
-   Webshell
-   ========================================================================== */
-$("wsBtn").addEventListener("click", async () => {
-  if (wsMode === "wrap") return runWrap();
-  const pw = $("wsPassword").value.trim();
-  if (!pw) {
-    setLog("[ERROR] 连接参数名不能为空");
-    setLogOpen(true);
-    return;
-  }
-  const enc = [...document.querySelectorAll("#wsEncChain input:checked")].map((i) => i.value);
-  const opts = {
-    lang: $("wsLang").value,
-    password: pw,
-    payloadKind: $("wsKind").value,
-    rawHex: $("wsHex").value.trim(),
-    encodes: enc,
-    renameVars: $("wsRename").checked,
-    junk: $("wsJunk").checked,
-    splitStrings: $("wsSplit").checked,
-    outDir: $("wsDir").value.trim(),
-    outName: $("wsName").value.trim(),
-  };
-  const btn = $("wsBtn");
-  btn.disabled = true;
-  btn.textContent = "生成中…";
-  try {
-    const r = await invoke("ws_generate", { opts });
-    setLog(r.log);
-    $("wsPreview").textContent = r.ok ? r.code : "生成失败，详见日志";
-    const res = $("result");
-    res.className = r.ok ? "result ok" : "result bad";
-    res.textContent = r.ok
-      ? `✔ webshell 已生成: ${r.output.split("/").pop()} (${r.size} bytes, key=0x${r.key.toString(16).padStart(2, "0")})`
-      : "✘ 生成失败，详见日志";
-    res.classList.remove("hidden");
-    setLogOpen(true);
-  } catch (err) {
-    setLog("[ERROR] " + err);
-    setLogOpen(true);
-  } finally {
-    btn.disabled = false;
-    btn.textContent = "生成 webshell";
-  }
-});
-
-/* ==========================================================================
-   混淆已有脚本（保功能）
-   ========================================================================== */
-async function runWrap() {
-  const src = $("wrapSrc").value.trim();
-  if (!src) {
-    setLog("[ERROR] 请先选择要混淆的脚本文件");
-    setLogOpen(true);
-    return;
-  }
-  const opts = {
-    lang: $("wrapLang").value,
-    srcPath: src,
-    encodes: [...document.querySelectorAll("#wsEncChain input:checked")].map((i) => i.value),
-    encodeWhole: $("wrapWhole").checked && wrapWholeSupported($("wrapLang").value),
-    renameVars: $("wrapRename").checked,
-    junk: $("wrapJunk").checked,
-    splitStrings: $("wrapSplit").checked,
-    stripComments: $("wrapStrip").checked,
-    outDir: $("wrapDir").value.trim(),
-    outName: $("wrapName").value.trim(),
-  };
-  const btn = $("wsBtn");
-  btn.disabled = true;
-  btn.textContent = "混淆中…";
-  try {
-    const r = await invoke("ws_wrap", { opts });
-    setLog(r.log);
-    $("wrapPreview").textContent = r.ok ? r.code : "混淆失败，详见日志";
-    const res = $("result");
-    res.className = r.ok ? "result ok" : "result bad";
-    res.textContent = r.ok
-      ? `✔ 已混淆: ${r.output.split("/").pop()} (${r.src_size} → ${r.size} bytes, 模式: ${r.mode})`
-      : "✘ 混淆失败，详见日志";
-    res.classList.remove("hidden");
-    setLogOpen(true);
-  } catch (err) {
-    setLog("[ERROR] " + err);
-    setLogOpen(true);
-  } finally {
-    btn.disabled = false;
-    btn.textContent = "开始混淆";
-  }
-}
-
-/* ==========================================================================
-   产物自审
-   ========================================================================== */
-async function runInspect(path) {
-  if (!path) return;
-  $("insBtn").disabled = true;
-  try {
-    const r = await invoke("inspect_exe", { path });
-    $("insScore").textContent = r.score;
-    $("insMeta").innerHTML = [
-      ["文件", r.path.split("/").pop()],
-      ["大小", fmtSize(r.size)],
-      ["架构", `${r.machine} (${r.bits}bit)`],
-      ["时间戳", r.timestamp],
-      ["sha256", r.sha256.slice(0, 16) + "…"],
-      ["签名", r.signed ? "有" : "无"],
-      ["资源", r.has_resources ? "有" : "无"],
-    ]
-      .map(([k, v]) => `<div class="arow"><dt>${k}</dt><dd class="mono">${esc(String(v))}</dd></div>`)
-      .join("");
-
-    $("insList").innerHTML = r.findings
-      .map((f) => {
-        const mark = f.level === "pass" ? "ok" : f.level === "warn" ? "warn" : "bad";
-        return `<li class="insitem ${mark}">
-          <span class="institle">${esc(f.title)}</span>
-          <span class="insdetail">${esc(f.detail)}</span>
-          ${f.hint ? `<span class="inshint">↳ ${esc(f.hint)}</span>` : ""}
-        </li>`;
-      })
-      .join("");
-    $("insReport").classList.remove("hidden");
-    $("insEmpty").classList.add("hidden");
-  } catch (err) {
-    setLog("[ERROR] 自审失败: " + err);
-    setLogOpen(true);
-  } finally {
-    $("insBtn").disabled = false;
-  }
-}
-
-$("insBtn").addEventListener("click", () => runInspect($("insPath").value.trim()));
-
-async function runVerify() {
-  const path = $("insPath").value.trim();
-  if (!path) {
-    setLog("[ERROR] 先选一个产物");
-    setLogOpen(true);
-    return;
-  }
-  const btn = $("verifyBtn");
-  btn.disabled = true;
-  try {
-    const r = await invoke("verify_exe", {
-      path,
-      backend: $("verifyBackend").value,
-      timeoutMs: 30000,
-      command: $("verifyCmd") ? $("verifyCmd").value.trim() : "",
-    });
-    setLog(
-      `[验证] backend=${r.backend} marker=${r.marker} exit=${r.exit_code} ${r.ok ? "通过" : "未通过"}\n` +
-        (r.stdout || "") +
-        (r.error ? "\n" + r.error : "")
-    );
-    setLogOpen(true);
-  } catch (e) {
-    setLog("[ERROR] 验证失败: " + e);
-    setLogOpen(true);
-  } finally {
-    btn.disabled = false;
-  }
-}
-$("verifyBtn").addEventListener("click", runVerify);
 
 /* ==========================================================================
    配置方案
@@ -877,7 +537,9 @@ function applyOpts(o) {
   setv("remoteUrl", o.remote_url);
   setv("timeMode", o.time_mode);
   setv("timeValue", o.time_value);
-  // TSA 界面已移除（见 index.html），固定用默认值
+  // TSA / 外部证书 / 签名算法在界面上没有控件（只有 CLI 提供），
+  // 这里不再对不存在的元素做 setv —— 旧代码声称"修好了回填"，
+  // 实际 #signAlg/#pfxPath/#pfxPass 三个 id 在 index.html 里根本不存在。
   setv("certSubj", o.cert_subject);
   setv("emit", o.emit || "exe");
   setv("cipher", o.cipher || "xor");
@@ -885,6 +547,13 @@ function applyOpts(o) {
   setv("injectTarget", o.inject_target);
   setv("preset", o.preset);
   setv("manifest", o.manifest);
+  setv("guardFile", o.guard_file);
+  setv("guardMode", o.guard_mode || "require");
+  setv("antiAction", o.anti_action || "off");
+  setv("antiThreshold", o.anti_threshold == null ? 60 : o.anti_threshold);
+  setv("localPath", o.local_path || "");
+  setv("beaconDelay", o.beacon_delay_ms || 0);
+  if ($("h_hmac")) $("h_hmac").checked = o.payload_hmac !== false;
   setv("console", o.console ? "console" : "gui");
   $("h_obf").checked = !!o.obfuscate;
   $("h_res").checked = !!o.res_full;
@@ -892,7 +561,7 @@ function applyOpts(o) {
   $("h_anti").checked = !!o.anti_strict;
   // 免杀增强：回填方案里存的勾选项（老方案没有该字段时全不勾）
   const hs = Array.isArray(o.harden) ? o.harden : [];
-  for (const [id, v] of HARDEN_ITEMS) $(id).checked = hs.includes(v);
+  for (const [id, v] of hardenItems()) $(id).checked = hs.includes(v);
   if (o.stomp_dll !== undefined && o.stomp_dll !== null) $("stompDll").value = o.stomp_dll;
   syncStompWarn();
   if (o.icon !== undefined) {
@@ -900,14 +569,20 @@ function applyOpts(o) {
     $("iconPath").value = o.icon.startsWith("lib:") ? "" : o.icon;
     syncIconUI();
   }
-  $("urlRow").classList.toggle("hidden", $("loadMode").value !== "remote");
+  {
+    const v = $("loadMode").value;
+    $("urlRow").classList.toggle("hidden", v !== "remote");
+    $("localRow").classList.toggle("hidden", v !== "local");
+    $("netRow").classList.toggle("hidden", v !== "remote" && v !== "local");
+  }
   $("timeRow").classList.toggle("hidden", $("timeMode").value !== "custom");
   syncEncWarn();
   syncModeWarn();
+  syncProtWarn();
   syncSummary();
 }
 
-$("profSave").addEventListener("click", async () => {
+on("profSave", "click", async () => {
   const name = $("profName").value.trim();
   if (!name) {
     setLog("[ERROR] 请先填方案名");
@@ -945,8 +620,8 @@ async function refreshList() {
 }
 const fmtSize = (n) => (n < 1024 ? n + " B" : (n / 1024).toFixed(1) + " KB");
 
-$("refreshBtn").addEventListener("click", refreshList);
-$("listDir").addEventListener("keydown", (e) => {
+on("refreshBtn", "click", refreshList);
+on("listDir", "keydown", (e) => {
   if (e.key === "Enter") refreshList();
 });
 
@@ -954,13 +629,122 @@ $("listDir").addEventListener("keydown", (e) => {
 (async function boot() {
   checkEnv();
   refreshProfiles();
+  syncOptionValues();
   try {
     $("abVer").textContent = await invoke("app_version");
+    const bi = $("abBuild");
+    if (bi) {
+      const ua = navigator.userAgent || "";
+      const arch = /arm64|aarch64/i.test(ua) ? "arm64" : "x64";
+      bi.textContent = "Tauri 2 · Rust (" + arch + ")";
+    }
   } catch (_) {}
   // 恢复上次配置（只填界面，不自动改路径以外的东西）
   try {
     const last = await invoke("last_opts");
     if (last && last.payload) applyOpts(last);
   } catch (_) {}
-  $("mxUseCurrent").click();
+  /* 已删除的「变体矩阵」视图残留引用，不再点击不存在的元素 */
 })();
+
+
+/* ---------- 取值域对齐（后端 option_values） ---------- */
+/// 拉一次后端枚举，把界面上多出来的选项删掉、缺的补上。
+/// 这个命令当初就是为"前端不再硬编码枚举"而写的，但前端从未调用过 ——
+/// 结果 harden 少 3 项、inject 少 1 项，全靠人肉维护两张表。
+async function syncOptionValues() {
+  let e;
+  try {
+    e = await invoke("option_values");
+  } catch (_) {
+    return;
+  }
+  const map = {
+    encoding: e.encoding,
+    mode: e.mode,
+    protect: e.protect,
+    timeMode: e.time,
+    loadMode: e.load,
+    emit: e.emit,
+    cipher: e.cipher,
+    inject: e.inject,
+  };
+  for (const [id, list] of Object.entries(map)) {
+    const sel = $(id);
+    if (!sel || !Array.isArray(list) || !list.length) continue;
+    const allowed = new Set(list);
+    const current = sel.value;
+    [...sel.options].forEach((opt) => {
+      if (!allowed.has(opt.value)) opt.remove();
+    });
+    const have = new Set([...sel.options].map((o) => o.value));
+    for (const v of list) {
+      if (have.has(v)) continue;
+      if (v === "") continue;
+      const opt = document.createElement("option");
+      opt.value = v;
+      opt.textContent = v;
+      sel.appendChild(opt);
+    }
+    sel.value = allowed.has(current) ? current : sel.options[0] ? sel.options[0].value : "";
+  }
+  ensureHardenBoxes(e.harden);
+  // 补齐后重新绑定摘要与互斥告警
+  for (const [id] of hardenItems()) {
+    const el = $(id);
+    if (el && !el.dataset.bound) {
+      el.dataset.bound = "1";
+      el.addEventListener("change", syncSummary);
+    }
+  }
+  syncSummary();
+  syncStompWarn();
+}
+
+/* ---------- 配置中心 ---------- */
+let appConfigCache = null;
+
+async function loadAppConfig() {
+  try {
+    const env = await invoke("config_load");
+    appConfigCache = env.config;
+    $("cfgPath").textContent = env.path;
+    $("cfgTrace").checked = !!env.config.general.trace;
+    $("cfgLogLevel").value = env.config.general.log_level;
+    $("cfgNotes").textContent = (env.notes || [])
+      .map((n) => `[${n.level}] ${n.msg}`)
+      .join("\n");
+  } catch (e) {
+    $("cfgNotes").textContent = "加载失败: " + e;
+  }
+}
+
+async function saveAppConfig() {
+  if (!appConfigCache) {
+    await loadAppConfig();
+    if (!appConfigCache) return;
+  }
+  appConfigCache.general.trace = $("cfgTrace").checked;
+  appConfigCache.general.log_level = $("cfgLogLevel").value;
+  try {
+    const p = await invoke("config_save", { cfg: appConfigCache });
+    $("cfgNotes").textContent = "已保存 → " + p;
+  } catch (e) {
+    $("cfgNotes").textContent = "保存失败: " + e;
+  }
+}
+
+/* 这些绑定用 on() 判空：对应页面被裁剪后自动跳过，不会拖垮 C2 构建。
+ * 注意 loadAppConfig 必须无条件执行 —— 配置中心在「设置」页，与已删视图无关。 */
+on("cfgReload", "click", loadAppConfig);
+on("cfgSave", "click", saveAppConfig);
+on("cfgReset", "click", async () => {
+  try {
+    const b = await invoke("config_reset", { keepBackup: true });
+    $("cfgNotes").textContent = "已恢复默认（备份: " + b + "）";
+    await loadAppConfig();
+  } catch (e) {
+    $("cfgNotes").textContent = "恢复失败: " + e;
+  }
+});
+if ($("cfgPath")) loadAppConfig();

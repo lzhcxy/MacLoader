@@ -49,7 +49,10 @@ fn safe_name(name: &str) -> String {
 
 pub fn save(name: &str, opts: &GenOpts) -> Result<String, String> {
     let d = dir();
-    fs::create_dir_all(&d).map_err(|e| e.to_string())?;
+    // 方案里含 `pfx_pass`（外部证书口令），目录与文件都必须仅属主可读
+    // （安全审查 S-2）。这里保留真实口令（否则载入方案要重新输入），
+    // 保护手段是 0700 目录 + 0600 文件。
+    crate::builder::secure_fs::ensure_dir_private(&d).map_err(|e| e.to_string())?;
     let p = d.join(format!("{}.json", safe_name(name)));
     let prof = Profile {
         name: name.trim().to_string(),
@@ -57,7 +60,7 @@ pub fn save(name: &str, opts: &GenOpts) -> Result<String, String> {
         saved_at: now(),
     };
     let s = serde_json::to_string_pretty(&prof).map_err(|e| e.to_string())?;
-    fs::write(&p, s).map_err(|e| e.to_string())?;
+    crate::builder::secure_fs::write_private(&p, s.as_bytes()).map_err(|e| e.to_string())?;
     Ok(p.to_string_lossy().to_string())
 }
 
@@ -94,10 +97,10 @@ pub fn delete(name: &str) -> Result<(), String> {
 /// 记忆「上次的配置」，下次启动自动恢复
 pub fn save_last(opts: &GenOpts) -> Result<(), String> {
     let d = dir();
-    fs::create_dir_all(&d).map_err(|e| e.to_string())?;
+    crate::builder::secure_fs::ensure_dir_private(&d).map_err(|e| e.to_string())?;
     let p = d.join("last.json");
     let s = serde_json::to_string_pretty(opts).map_err(|e| e.to_string())?;
-    fs::write(p, s).map_err(|e| e.to_string())
+    crate::builder::secure_fs::write_private(&p, s.as_bytes()).map_err(|e| e.to_string())
 }
 
 pub fn load_last() -> Option<GenOpts> {
@@ -109,9 +112,13 @@ pub fn load_last() -> Option<GenOpts> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::{Mutex, MutexGuard};
+    use std::sync::MutexGuard;
 
-    static ENV_LOCK: Mutex<()> = Mutex::new(());
+    /// 进程级环境变量必须串行：与 `config` 模块共用同一把锁，
+    /// 否则两个模块的测试会互相把 MACLOADER_CONFIG_DIR 切走。
+    fn env_lock() -> MutexGuard<'static, ()> {
+        crate::builder::config::env_lock()
+    }
 
     struct TestEnv {
         path: PathBuf,
@@ -120,7 +127,7 @@ mod tests {
 
     impl TestEnv {
         fn new() -> Self {
-            let guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let guard = env_lock();
             let path = std::env::temp_dir().join(format!(
                 "macloader-profile-test-{}-{}",
                 std::process::id(),

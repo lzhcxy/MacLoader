@@ -19,7 +19,6 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use crate::builder::generate::generate;
-use crate::builder::inspect::inspect;
 use crate::builder::tools;
 use crate::builder::GenOpts;
 
@@ -90,42 +89,42 @@ fn assert_is_pe(path: &Path, min_size: usize) {
     );
 }
 
-/// 生成 → 产物是合法 PE → 自审能读回。
+/// 投放门禁：守卫路径必须真的编进产物，且日志明确记录。
+///
+/// 这里验证的是「编译链路 + 字符串嵌入」；运行时判定（文件存在与否）
+/// 属产物行为，需要在 Windows/wine 上验证。
 #[test]
 #[ignore = "需要 mingw-w64；用 cargo test -- --ignored 打开"]
-fn build_then_inspect() {
+fn guard_file_is_embedded() {
     let _g = lock();
     if skip_if_no_toolchain() {
         return;
     }
-    let dir = workdir("build");
+    let dir = workdir("guard");
     let payload = payload_fixture(&dir);
 
-    let r = generate(&opts(&dir, &payload, "e2e.exe"));
+    let mut o = opts(&dir, &payload, "guard_req.exe");
+    o.guard_file = "license.dat".into();
+    o.guard_mode = "require".into();
+    let r = generate(&o);
     assert!(r.ok, "生成失败:\n{}", r.log);
-    assert!(!r.sha256.is_empty(), "结果里应有产物摘要");
+    assert!(r.log.contains("[4d] 投放门禁"), "日志缺少门禁记录:\n{}", r.log);
+    assert!(r.log.contains("必须存在才执行"), "日志应说明模式:\n{}", r.log);
 
-    let exe = Path::new(&r.output);
-    assert_is_pe(exe, 16 * 1024);
-    assert_eq!(fs::metadata(exe).unwrap().len(), r.size, "结果里的体积与实际文件不符");
-
-    let rep = inspect(exe.to_str().expect("路径非 UTF-8")).expect("自审解析失败");
-    assert!(rep.ok);
-    assert_eq!(rep.bits, 64, "默认 arch=x64");
-    assert!(!rep.findings.is_empty(), "自审应产出特征清单");
+    let bytes = fs::read(&r.output).expect("产物读不出来");
+    let needle = b"license.dat";
     assert!(
-        !rep.findings
-            .iter()
-            .any(|f| f.title.contains("RWX") && f.level == "fail"),
-        "默认 protect=rx 不该出现 RWX 致命项：{:?}",
-        rep.findings
-            .iter()
-            .filter(|f| f.level == "fail")
-            .map(|f| f.title.clone())
-            .collect::<Vec<_>>()
+        bytes.windows(needle.len()).any(|w| w == needle),
+        "产物里找不到守卫路径"
     );
 
-    fs::remove_dir_all(&dir).ok();
+    // forbid 模式也要能编过，且日志口径不同
+    let mut o2 = opts(&dir, &payload, "guard_forbid.exe");
+    o2.guard_file = "C:\\agent\\sandbox.txt".into();
+    o2.guard_mode = "forbid".into();
+    let r2 = generate(&o2);
+    assert!(r2.ok, "生成失败:\n{}", r2.log);
+    assert!(r2.log.contains("存在则不执行"), "{}", r2.log);
 }
 
 /// 同种子 + 同配置 + 关签名 → 两次产物逐字节相同。
@@ -188,7 +187,6 @@ fn seed_is_reproducible_across_processes() {
     fs::remove_dir_all(&dir).ok();
 }
 
-/// DLL 形态也能编出来：导出表与 PE 结构由加载器侧保证，这里只钉「能产出合法 PE」。
 #[test]
 #[ignore = "需要 mingw-w64；用 cargo test -- --ignored 打开"]
 fn emit_dll() {
@@ -238,8 +236,7 @@ fn emit_hta() {
     fs::remove_dir_all(&dir).ok();
 }
 
-/// 找到 `cargo build --release` 产出的可执行文件。
-/// 测试二进制在 `target/<profile>/deps/` 下，主程序在它的上两级。
+/// 定位 `cargo build --release` 产出的二进制，供跨进程测试使用。
 fn cli_binary() -> Option<PathBuf> {
     let exe = std::env::current_exe().ok()?;
     let mut dir = exe.parent()?.to_path_buf();

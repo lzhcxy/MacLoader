@@ -215,6 +215,12 @@ pub fn verify(exe: &str, opts: &VerifyOpts) -> Result<VerifyResult, String> {
 
     let marker_seen = marker.is_file() || stdout.contains("VERIFY_OK");
     let exit_code = status.and_then(|s| s.code());
+    // 退出码必须为 0 才算通过（安全审查 S-6）：
+    // 旧实现只要求「看到标记」，于是崩在半路的产物（标记已写、随后崩溃）
+    // 和被信号杀死的产物都会被判通过，直接污染 experiments 的通过率。
+    // 注意：被信号杀死时 `status.code()` 为 None，`success()` 为 false，
+    // 因此这里用 `success()` 而不是比较 code。
+    let exit_ok = status.map(|s| s.success()).unwrap_or(false);
     let mut error = String::new();
     if timed_out {
         error = format!("超时（{} ms）", opts.timeout_ms);
@@ -224,15 +230,16 @@ pub fn verify(exe: &str, opts: &VerifyOpts) -> Result<VerifyResult, String> {
         } else {
             stderr.trim().to_string()
         };
-    } else if let Some(c) = exit_code {
-        if c != 0 {
-            error = format!("标记已写入，但进程退出码 {c}");
-        }
+    } else if !exit_ok {
+        error = match exit_code {
+            Some(c) => format!("标记已写入，但进程退出码 {c}"),
+            None => "标记已写入，但进程被信号终止".into(),
+        };
     }
 
     let _ = std::fs::remove_file(&marker);
     Ok(VerifyResult {
-        ok: marker_seen && !timed_out,
+        ok: marker_seen && !timed_out && exit_ok,
         backend,
         ran: true,
         marker: marker_seen,
@@ -294,6 +301,36 @@ mod tests {
         let r = verify(&exe.to_string_lossy(), &o).expect("应能执行");
         assert!(r.ok, "{:?}", r);
         assert!(r.marker);
+    }
+
+    #[test]
+    fn nonzero_exit_is_not_ok_even_with_marker() {
+        // 安全审查 S-6 的回归：标记已写但进程非 0 退出，不能算通过。
+        let exe = std::env::current_exe().unwrap();
+        let o = VerifyOpts {
+            backend: "command".into(),
+            command: "echo VERIFY_OK test; exit 3".into(),
+            timeout_ms: 5_000,
+        };
+        let r = verify(&exe.to_string_lossy(), &o).expect("应能执行");
+        assert!(r.marker, "标记应被识别: {:?}", r);
+        assert!(!r.ok, "非 0 退出不能算通过: {:?}", r);
+        assert_eq!(r.exit_code, Some(3));
+        assert!(r.error.contains('3'), "错误信息应含退出码: {}", r.error);
+    }
+
+    #[test]
+    fn marker_file_alone_passes_when_exit_is_zero() {
+        // 用 {marker} 写标记文件（模拟 loader 的 LDR_VERIFY_MARKER 协议）
+        let exe = std::env::current_exe().unwrap();
+        let o = VerifyOpts {
+            backend: "command".into(),
+            command: "printf ready > {marker}".into(),
+            timeout_ms: 5_000,
+        };
+        let r = verify(&exe.to_string_lossy(), &o).expect("应能执行");
+        assert!(r.marker, "标记文件应被识别: {:?}", r);
+        assert!(r.ok, "退出码 0 + 标记存在应通过: {:?}", r);
     }
 
     #[test]

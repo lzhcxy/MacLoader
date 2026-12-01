@@ -61,10 +61,9 @@ pub fn preset_subject(spec: &str) -> String {
         return d_subj();
     }
     // 两家预设厂商都注册在美国；自定义厂商时沿用 US 比留空更像正常软件。
-    let country = match company {
-        "Adobe Inc." => "US",
-        _ => "US",
-    };
+    // （旧实现写了一个 `"Adobe Inc." => "US", _ => "US"` 的恒等 match —— 
+    //  分支永远等值，读起来像有判断，实际是死代码。）
+    let country = "US";
     format!("/C={country}/O={company}/CN={product}")
 }
 

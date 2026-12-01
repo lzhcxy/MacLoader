@@ -152,7 +152,16 @@ def scan_codegen_assets(rootdir, blob=None):
     """
     if not rootdir or not os.path.isdir(rootdir):
         return None
-    base = os.path.join(rootdir, "src-tauri", "target", "release", "build")
+    # 目标三元组：默认本机（macOS），交叉编译 Windows 版时用
+    #   MACLOADER_TARGET=x86_64-pc-windows-gnu ./tools/verify.sh ...
+    # 旧实现把路径写死成 target/release/build，dist-windows/WinLoader.exe 的
+    # 前端一致性完全无法校验。
+    triple = os.environ.get("MACLOADER_TARGET", "").strip()
+    parts = ["src-tauri", "target"]
+    if triple:
+        parts.append(triple)
+    parts += ["release", "build"]
+    base = os.path.join(rootdir, *parts)
     if not os.path.isdir(base):
         return None
     dirs = [

@@ -4,7 +4,7 @@
 //!  1. 证书缓存：把 subject 摘要进文件名，使「换图标 → 换证书」真正生效
 //!     （旧实现固定用一个 codesign.pfx，改了 subject 也复用旧证书，
 //!      签名者与 VERSIONINFO 的 CompanyName 又对不上了）。
-//!  2. 产物自审：给出 exe 的 sha256 便于跨机器比对同一份样本。
+//!  2. 产物摘要：给出 exe 的 sha256 便于跨机器比对同一份样本。
 
 pub fn sha256(data: &[u8]) -> [u8; 32] {
     const K: [u32; 64] = [
@@ -91,6 +91,41 @@ pub fn sha256(data: &[u8]) -> [u8; 32] {
     out
 }
 
+/// HMAC-SHA256(key, data)，block size 64，与 loader.cpp 的 hmac_sha256 一致。
+/// 用于外置/远程载荷完整性认证（防止 payload 被替换或篡改）。
+pub fn hmac_sha256(key: &[u8; 32], data: &[u8]) -> [u8; 32] {
+    let mut k = [0u8; 64];
+    k[..32].copy_from_slice(key);
+    let mut ipad = [0u8; 64];
+    let mut opad = [0u8; 64];
+    for i in 0..64 {
+        ipad[i] = k[i] ^ 0x36;
+        opad[i] = k[i] ^ 0x5c;
+    }
+    // inner = SHA256(ipad || data)
+    let mut inner_msg = Vec::with_capacity(64 + data.len());
+    inner_msg.extend_from_slice(&ipad);
+    inner_msg.extend_from_slice(data);
+    let inner = sha256(&inner_msg);
+    // out = SHA256(opad || inner)
+    let mut outer_msg = Vec::with_capacity(64 + 32);
+    outer_msg.extend_from_slice(&opad);
+    outer_msg.extend_from_slice(&inner);
+    sha256(&outer_msg)
+}
+
+/// 给外置载荷封装认证头：
+///   [4B magic "MLP1"][8B 明文长度 LE][32B HMAC-SHA256(密文)][密文...]
+/// 与 loader.cpp 的 download_one / read_local_payload 解析一致。
+pub fn wrap_payload(cipher: &[u8], hmac_key: &[u8; 32]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(44 + cipher.len());
+    out.extend_from_slice(b"MLP1");
+    out.extend_from_slice(&(cipher.len() as u64).to_le_bytes());
+    out.extend_from_slice(&hmac_sha256(hmac_key, cipher));
+    out.extend_from_slice(cipher);
+    out
+}
+
 /// hex 小写串，用于展示与文件名
 pub fn hex(d: &[u8]) -> String {
     d.iter().map(|b| format!("{b:02x}")).collect()
@@ -141,6 +176,28 @@ mod tests {
         for n in [55usize, 56, 57, 63, 64, 65, 119, 120, 121] {
             assert_eq!(sha256_hex(&vec![0x5au8; n]).len(), 64, "n={n}");
         }
+    }
+
+    #[test]
+    fn hmac_sha256_rfc4231_vector() {
+        // RFC 4231 test case 2: key="Jefe", data="what do ya want for nothing?"
+        let mut key = [0u8; 32];
+        key[..4].copy_from_slice(b"Jefe");
+        let mac = hmac_sha256(&key, b"what do ya want for nothing?");
+        assert_eq!(
+            hex(&mac),
+            "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
+        );
+    }
+
+    #[test]
+    fn wrap_payload_header_layout() {
+        let key = [0x11u8; 32];
+        let w = wrap_payload(b"ABCDEFGH", &key);
+        assert_eq!(&w[..4], b"MLP1");
+        assert_eq!(&w[4..12], &8u64.to_le_bytes());
+        assert_eq!(&w[12..44], &hmac_sha256(&key, b"ABCDEFGH"));
+        assert_eq!(&w[44..], b"ABCDEFGH");
     }
 
     #[test]

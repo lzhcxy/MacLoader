@@ -475,30 +475,10 @@ body:not(.view-c2) .env,
 body:not(.view-c2) #drawerBtn,
 body:not(.view-c2) #genBtn { display: none !important; }
 
-/* 顶栏主按钮：只在自己的视图里出现 */
-#mxBtn, #wsBtn { display: none; }
-body.view-matrix #mxBtn,
-body.view-ws     #wsBtn { display: inline-flex; align-items: center; justify-content: center; }
-body.view-matrix #genBtn, body.view-ws #genBtn, body.view-inspect #genBtn { display: none !important; }
-
-/* ================== 替代视图（Webshell / 设置 / 关于） ================== */
+/* ================== 替代视图（设置 / 关于） ================== */
 .pageview { display: none; flex: 1 1 auto; min-height: 0; overflow-y: auto; background: var(--content); }
-body.view-matrix   #matrixView   { display: flex; }
-body.view-ws       #wsView       { display: flex; }
-body.view-inspect  #inspectView  { display: flex; }
 body.view-settings #settingsView { display: flex; }
 body.view-about    #aboutView    { display: flex; }
-
-/* Webshell 占位 */
-.phbox { flex: 1; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 8px; padding: 24px; }
-.phbox .ph-art {
-  width: 60px; height: 60px; border-radius: 15px; margin-bottom: 2px;
-  background: var(--sunken); border: 1px solid var(--line-soft);
-  display: grid; place-items: center; color: var(--fg-3);
-}
-.phbox .ph-art svg { width: 28px; height: 28px; stroke-width: 1.4; }
-.phbox h2 { font-size: 16px; font-weight: 600; color: var(--fg); letter-spacing: -.01em; }
-.phbox p  { font-size: 13px; color: var(--fg-3); }
 
 /* 设置 */
 .settings { margin: 0 auto; width: 100%; max-width: 620px; padding: 30px 28px 40px; display: flex; flex-direction: column; gap: 18px; }
@@ -634,6 +614,11 @@ html[data-theme="dark"] .mxtab.active { background: #f5f5f7; border-color: #f5f5
 .insdetail { color: var(--fg-2); }
 .inshint { color: var(--fg-3); font-size: 11px; line-height: 1.5; }
 .insempty { padding: 18px 4px; font-size: 13px; color: var(--fg-3); text-align: center; }
+
+/* v1.5：环境检测 / 完整性 / 配置中心 */
+.envsum { margin-top: 10px; }
+.cfgpath { flex: 1; font: 11px/1.5 var(--mono); color: var(--fg-3); word-break: break-all; }
+.cfgnotes { margin-top: 8px; font: 11px/1.5 var(--mono); color: var(--fg-3); white-space: pre-wrap; max-height: 130px; overflow: auto; }
 
 /* ================== 设置：方案与环境 ================== */
 .proflist { display: flex; flex-direction: column; gap: 4px; }

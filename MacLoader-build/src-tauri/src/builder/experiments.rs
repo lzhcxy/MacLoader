@@ -22,7 +22,7 @@ pub struct Record {
     /// Unix 秒
     #[serde(default)]
     pub ts: i64,
-    /// build | verify | webshell
+    /// build | verify
     #[serde(default)]
     pub kind: String,
     /// 变体后缀 / 输出文件名
@@ -56,21 +56,48 @@ pub fn path() -> PathBuf {
 }
 
 pub fn append(rec: &Record) -> Result<(), String> {
-    // 矩阵并行编译时多个 worker 同时写；O_APPEND 只保证单次 write 原子，
-    // 而 write_fmt 可能拆成多次写。这里用进程内锁把整行写串起来。
+    // 并发写保护：
+    // 1. 进程内 Mutex —— 矩阵并行 worker 用，串行化整行写入。
+    // 2. flock（Unix）—— 多进程（GUI + CLI）同时跑时保证不交错。
+    //    O_APPEND 保证单次 write 原子，但 write_fmt 可能拆成多次；
+    //    flock 在进程级把「打开 → 写 → 关」整段串起来。
     static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let p = path();
     if let Some(dir) = p.parent() {
-        fs::create_dir_all(dir).map_err(|e| format!("创建实验目录失败: {e}"))?;
+        crate::builder::secure_fs::ensure_dir_private(dir)
+            .map_err(|e| format!("创建实验目录失败: {e}"))?;
     }
-    let line = serde_json::to_string(rec).map_err(|e| format!("序列化实验记录失败: {e}"))?;
+    // `Record.opts` 是完整 GenOpts，含 `pfx_pass`。历史记录没有回放需求，
+    // 落盘前把口令替换为占位符（安全审查 S-2）；方案文件仍保留真实值，
+    // 因为载入方案需要它。
+    let mut value = serde_json::to_value(rec)
+        .map_err(|e| format!("序列化实验记录失败: {e}"))?;
+    if let Some(opts) = value.get_mut("opts") {
+        crate::builder::secure_fs::redact_secrets(opts);
+    }
+    let line = serde_json::to_string(&value)
+        .map_err(|e| format!("序列化实验记录失败: {e}"))?;
     let mut f = OpenOptions::new()
         .create(true)
         .append(true)
         .open(&p)
         .map_err(|e| format!("打开实验记录失败: {e}"))?;
-    writeln!(f, "{line}").map_err(|e| format!("写入实验记录失败: {e}"))
+    // 记录里有构建参数（可能含载荷路径/证书路径），仅属主可读。
+    crate::builder::secure_fs::restrict(&p);
+    // Unix: flock 独占写锁；Windows 用默认文件锁语义（OpenOptions append 打开即独占）
+    #[cfg(unix)]
+    {
+        use std::os::unix::io::AsRawFd;
+        extern "C" {
+            fn flock(fd: i32, operation: i32) -> i32;
+        }
+        const LOCK_EX: i32 = 2;
+        unsafe { flock(f.as_raw_fd(), LOCK_EX) };
+    }
+    let r = writeln!(f, "{line}").map_err(|e| format!("写入实验记录失败: {e}"));
+    // Drop f 时 flock 自动释放（无需显式 unlock —— flock 是文件描述符级别的）
+    r
 }
 
 /// 读取最近 `limit` 条（按文件顺序，最新在最后）。
@@ -126,9 +153,9 @@ pub fn stats(facet: &str) -> Vec<GroupStat> {
         }
     }
 
-    let mut map: std::collections::BTreeMap<String, (u64, u64, u64, f64)> =
+    let mut map: std::collections::BTreeMap<String, (u64, u64, u64, f64, u64)> =
         std::collections::BTreeMap::new();
-    for r in all.iter().filter(|r| r.kind == "build" || r.kind == "webshell") {
+    for r in all.iter().filter(|r| r.kind == "build") {
         let v = match facet {
             "encoding" => r.opts.get("encoding").and_then(|x| x.as_str()),
             "mode" => r.opts.get("mode").and_then(|x| x.as_str()),
@@ -168,7 +195,8 @@ pub fn stats(facet: &str) -> Vec<GroupStat> {
                 .unwrap_or_else(|| "false".into()),
             _ => v.unwrap_or("?").to_string(),
         };
-        let e = map.entry(value).or_insert((0, 0, 0, 0.0));
+        // 元组：(总数, 已验证, 通过, 分数总和, 有分数的条数)
+        let e = map.entry(value).or_insert((0, 0, 0, 0.0, 0u64));
         e.0 += 1;
         if let Some(ok) = verify.get(&r.sha256) {
             e.1 += 1;
@@ -178,18 +206,21 @@ pub fn stats(facet: &str) -> Vec<GroupStat> {
         }
         if let Some(s) = r.score {
             e.3 += s as f64;
+            e.4 += 1;
         }
     }
 
     map.into_iter()
-        .map(|(value, (total, verified, passed, score_sum))| GroupStat {
+        .map(|(value, (total, verified, passed, score_sum, score_n))| GroupStat {
             group: facet.into(),
             value,
             total,
             verified,
             passed,
-            avg_score: if total > 0 {
-                score_sum / total as f64
+            // 分母只能是「有分数的条数」：用 total 会把没打分的构建算成 0 分，
+            // 平均分被腰斩（旧实现的实际行为）。
+            avg_score: if score_n > 0 {
+                score_sum / score_n as f64
             } else {
                 0.0
             },

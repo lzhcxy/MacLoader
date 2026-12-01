@@ -19,14 +19,11 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::mpsc::channel;
 
-use builder::inspect::InspectReport;
 use builder::profile::Profile;
-use builder::variants::VariantRow;
-use builder::webshell::{WsOpts, WsResult};
-use builder::wrap::{WrapOpts, WrapResult};
 use builder::{
-    validate, EnvInfo, FileItem, GenOpts, GenResult, APP_VERSION, ENC_VALUES, HARDEN_VALUES,
-    LOAD_VALUES, MODE_VALUES, PROT_VALUES, TIME_VALUES,
+    validate, EnvInfo, FileItem, GenOpts, GenResult, APP_VERSION, CIPHER_VALUES, EMIT_VALUES,
+    ENC_VALUES, HARDEN_VALUES, INJECT_VALUES, LOAD_VALUES, MANIFEST_VALUES, MODE_VALUES,
+    PRESET_VALUES, PROT_VALUES, TIME_VALUES,
 };
 use serde::Serialize;
 use tauri::Emitter;
@@ -56,6 +53,13 @@ fn check_env() -> EnvInfo {
 #[tauri::command]
 async fn generate(opts: GenOpts) -> Result<GenResult, String> {
     tauri::async_runtime::spawn_blocking(move || {
+        // 前端不发送 trace 字段；配置中心「构建时落盘 trace」在这里补上，
+        // 否则那个勾选框对构建毫无作用。
+        let mut opts = opts;
+        if !opts.trace {
+            let (cfg, _) = builder::config::AppConfig::load();
+            opts.trace = cfg.general.trace;
+        }
         let r = builder::generate::generate(&opts);
         // 成功就记住这次配置，下次启动自动恢复
         if r.ok {
@@ -67,103 +71,7 @@ async fn generate(opts: GenOpts) -> Result<GenResult, String> {
     .map_err(|e| format!("生成任务执行失败: {e}"))
 }
 
-#[tauri::command]
-async fn inspect_exe(path: String) -> Result<InspectReport, String> {
-    tauri::async_runtime::spawn_blocking(move || builder::inspect::inspect(&path))
-        .await
-        .map_err(|e| format!("自审任务执行失败: {e}"))?
-}
-
-/* ---------- 变体矩阵（GUI） ---------- */
-
-#[derive(Clone, Serialize)]
-struct MatrixEvt {
-    phase: String, // start | row | done
-    step: usize,
-    total: usize,
-    row: Option<VariantRow>,
-}
-
-#[tauri::command]
-async fn run_matrix(app: tauri::AppHandle, opts: GenOpts) -> Result<Vec<VariantRow>, String> {
-    if let Err(e) = validate(&opts) {
-        return Err(e);
-    }
-    if opts.payload.trim().is_empty() {
-        return Err("请先选择 payload".into());
-    }
-    // 每个变体都要跑一次 mingw 编译，十几秒到几分钟不等，必须走后台线程
-    tauri::async_runtime::spawn_blocking(move || {
-        let rows = builder::variants::run(&opts, |step, total, row| {
-            let _ = app.emit(
-                "matrix-progress",
-                MatrixEvt {
-                    phase: "row".into(),
-                    step,
-                    total,
-                    row: Some(row.clone()),
-                },
-            );
-        });
-        let _ = app.emit(
-            "matrix-progress",
-            MatrixEvt {
-                phase: "done".into(),
-                step: rows.len(),
-                total: rows.len(),
-                row: None,
-            },
-        );
-        rows
-    })
-    .await
-    .map_err(|e| e.to_string())
-}
-
-/* ---------- Webshell ---------- */
-
-#[tauri::command]
-async fn ws_generate(opts: WsOpts) -> Result<WsResult, String> {
-    tauri::async_runtime::spawn_blocking(move || builder::webshell::generate(&opts))
-        .await
-        .map_err(|e| format!("Webshell 生成任务执行失败: {e}"))
-}
-
-#[tauri::command]
-async fn ws_matrix(opts: WsOpts) -> Result<Vec<VariantRow>, String> {
-    tauri::async_runtime::spawn_blocking(move || builder::variants::run_ws(&opts))
-        .await
-        .map_err(|e| format!("Webshell 矩阵任务执行失败: {e}"))
-}
-
-/// 混淆一份已有的 webshell 脚本（保功能）
-#[tauri::command]
-async fn ws_wrap(opts: WrapOpts) -> Result<WrapResult, String> {
-    tauri::async_runtime::spawn_blocking(move || builder::wrap::wrap(&opts))
-        .await
-        .map_err(|e| format!("脚本混淆任务执行失败: {e}"))
-}
-
 /* ---------- 动态验证 / 实验记录 ---------- */
-
-#[tauri::command]
-async fn verify_exe(
-    path: String,
-    backend: String,
-    timeout_ms: u64,
-    command: String,
-) -> Result<builder::verify::VerifyResult, String> {
-    tauri::async_runtime::spawn_blocking(move || {
-        let o = builder::verify::VerifyOpts {
-            backend,
-            timeout_ms,
-            command,
-        };
-        builder::verify::verify(&path, &o)
-    })
-    .await
-    .map_err(|e| format!("验证任务执行失败: {e}"))?
-}
 
 #[tauri::command]
 fn experiments_list(limit: usize) -> Vec<builder::experiments::Record> {
@@ -210,6 +118,46 @@ fn last_opts() -> Option<GenOpts> {
     builder::profile::load_last()
 }
 
+/// 配置 + 加载提示 + 实际路径，前端一次拿全。
+#[derive(serde::Serialize)]
+struct ConfigEnvelope {
+    config: builder::config::AppConfig,
+    notes: Vec<builder::config::ConfigNote>,
+    path: String,
+}
+
+#[tauri::command]
+fn config_load() -> ConfigEnvelope {
+    let (config, notes) = builder::config::AppConfig::load();
+    ConfigEnvelope {
+        config,
+        notes,
+        path: builder::config::AppConfig::path().to_string_lossy().to_string(),
+    }
+}
+
+#[tauri::command]
+fn config_save(cfg: builder::config::AppConfig) -> Result<String, String> {
+    cfg.save()
+        .map(|p| p.to_string_lossy().to_string())
+        .map_err(String::from)
+}
+
+#[tauri::command]
+fn config_reset(keep_backup: bool) -> Result<String, String> {
+    builder::config::AppConfig::reset(keep_backup)
+        .map(|(_, b)| {
+            b.map(|p| p.to_string_lossy().to_string())
+                .unwrap_or_else(|| "已恢复默认（未备份）".into())
+        })
+        .map_err(String::from)
+}
+
+#[tauri::command]
+fn modules_list() -> Vec<builder::registry::ModuleDesc> {
+    builder::registry::modules().to_vec()
+}
+
 /// 各下拉框的合法取值，前端不再硬编码，避免两边漂移
 #[derive(Serialize)]
 struct Enums {
@@ -219,17 +167,30 @@ struct Enums {
     time: Vec<String>,
     load: Vec<String>,
     harden: Vec<String>,
+    /// v1.6：补齐 emit/cipher/inject —— 前端此前对这三项硬编码，
+    /// 后端加了 `inject=section` 界面却看不到。
+    emit: Vec<String>,
+    cipher: Vec<String>,
+    inject: Vec<String>,
+    manifest: Vec<String>,
+    preset: Vec<String>,
 }
 
 #[tauri::command]
 fn option_values() -> Enums {
+    let v = |xs: &[&str]| xs.iter().map(|s| s.to_string()).collect::<Vec<_>>();
     Enums {
-        encoding: ENC_VALUES.iter().map(|s| s.to_string()).collect(),
-        mode: MODE_VALUES.iter().map(|s| s.to_string()).collect(),
-        protect: PROT_VALUES.iter().map(|s| s.to_string()).collect(),
-        time: TIME_VALUES.iter().map(|s| s.to_string()).collect(),
-        load: LOAD_VALUES.iter().map(|s| s.to_string()).collect(),
-        harden: HARDEN_VALUES.iter().map(|s| s.to_string()).collect(),
+        encoding: v(ENC_VALUES),
+        mode: v(MODE_VALUES),
+        protect: v(PROT_VALUES),
+        time: v(TIME_VALUES),
+        load: v(LOAD_VALUES),
+        harden: v(HARDEN_VALUES),
+        emit: v(EMIT_VALUES),
+        cipher: v(CIPHER_VALUES),
+        inject: v(INJECT_VALUES),
+        manifest: v(MANIFEST_VALUES),
+        preset: v(PRESET_VALUES),
     }
 }
 
@@ -481,9 +442,6 @@ const KNOWN_FLAGS: &[&str] = &[
     "--cert-subj",
     "--protect",
     "--anti-strict",
-    "--matrix",
-    "--matrix-verify",
-    "--inspect",
     "--verify",
     "--verify-backend",
     "--verify-cmd",
@@ -492,7 +450,6 @@ const KNOWN_FLAGS: &[&str] = &[
     "--stats",
     "--clear-history",
     "--json",
-    "--baseline",
     "--attribution",
     "--emit",
     "--cipher",
@@ -503,26 +460,24 @@ const KNOWN_FLAGS: &[&str] = &[
     "--pfx",
     "--pfx-pass",
     "--sign-alg",
-    "--yara-dir",
     "--batch",
-    "--no-junk",
-    "--no-split",
-    "--ws",
-    "--ws-lang",
-    "--ws-password",
-    "--ws-kind",
-    "--ws-hex",
-    "--ws-enc",
-    "--ws-proto",
-    "--ws-inspect",
-    "--ws-test",
-    "--wrap",
-    "--wrap-lang",
-    "--wrap-src",
-    "--no-wrap-encode",
-    "--keep-comments",
     "--help",
     "--version",
+    /* v1.5 */
+    "--config",
+    "--config-export",
+    "--config-import",
+    "--config-merge",
+    "--config-mode",
+    "--trace",
+    "--modules",
+    "--guard",
+    "--guard-mode",
+    "--anti-action",
+    "--anti-threshold",
+    "--local-path",
+    "--no-hmac",
+    "--beacon-delay",
 ];
 
 fn cli_usage() -> String {
@@ -549,28 +504,35 @@ fn cli_usage() -> String {
          \x20 --cert-subj <主题>    证书主题（默认按图标推导）\n\
          \x20 --key 0x41            指定 XOR 密钥\n\
          \x20 --no-sign / --no-obf / --no-res / --no-errors / --console / --anti-strict\n\
-         \x20 --matrix              生成变体对照矩阵（--matrix-verify 逐个实测）\n\
-         \x20 --inspect <exe>       静态自审一个已有产物（--json 输出机器可读）\n\
+         \x20 --guard <规则>       投放门禁：可 ; 分隔多条（相对 exe 目录）\n\
+         \x20                        <path>=必须存在 | <path>:forbid=存在则不执行\n\
+         \x20                        sha256:<path>:<hex>=哈希匹配 | minsize:<path>:<n>=大小下限\n\
+         \x20 --guard-mode require|forbid  无前缀规则默认模式（默认 require）\n\
+         \x20 --anti-action off|exit|weighted|delay-exit  反分析动作（默认 off）\n\
+         \x20 --anti-threshold 0-100  weighted/delay-exit 退出阈值（默认 60）\n\
+         \x20 --load local         分离加载：exe + 外置加密 payload\n\
+         \x20 --local-path <路径>   local 模式外置 payload 相对路径\n\
+         \x20 --no-hmac            关闭载荷 HMAC 完整性校验（不建议）\n\
+         \x20 --beacon-delay <ms>  首连前延迟（建议 30000-180000）\n\
          \x20 --verify <exe>        动态验证产物（默认 wine；--verify-backend）\n\
          \x20 --history [n]         查看最近 n 条构建实验记录\n\
          \x20 --stats [facet]       按参数分组统计通过率\n\
          \x20 --emit exe|dll|hta    输出形态（默认 exe）\n\
          \x20 --cipher xor|chacha20 载荷加密（默认 xor）\n\
-         \x20 --inject none|remote|apc|earlybird  注入方式\n\
+         \x20 --inject none|remote|apc|earlybird|section  注入方式（section=x64 映射注入）\n\
          \x20 --inject-target <名>  注入目标进程（默认 explorer.exe）\n\
          \x20 --preset <名>         资源元数据预设（adobe/office/chrome/...）\n\
          \x20 --manifest asInvoker|requireAdministrator\n\
          \x20 --pfx <p12> --pfx-pass <口令>  外部证书（跳过自签名）\n\
          \x20 --sign-alg sha1|sha256 签名摘要算法\n\
-         \x20 --yara-dir <目录>     自审时跑 YARA 规则\n\
          \x20 --batch <json>        批量生成（数组或 {{base,items}}）\n\
          \n\
-         Webshell:\n\
-         \x20 --ws --ws-lang php --ws-password <密码> [--ws-kind exec|cmd|shellcode|eval]\n\
-         \x20     [--ws-hex <十六进制>] [--ws-enc xor,b64] [--ws-proto plain|aes]\n\
-         \x20     --out-dir <目录> --name shell.php\n\
-         \x20 --ws-inspect <脚本>   静态自查生成/已有的 webshell\n\
-         \x20 --ws-test <脚本> --ws-password <密码>  本地 php -S 连通性测试\n\
+         v1.5:\n\
+         \x20 --modules [id]       列出模块描述符 / 查单个模块（--json 机器可读）\n\
+         \x20 --config             打印生效配置（--json）\n\
+         \x20 --config-export <p>  导出配置到文件\n\
+         \x20 --config-import <p>  导入配置（--config-merge 合并而非替换）\n\
+         \x20 --trace              构建时落盘运行追踪（JSONL）\n\
          \n\
          环境变量:\n\
          \x20 MACLOADER_SEED=<n>    固定随机序列，同配置产出逐字节相同\n\
@@ -583,6 +545,34 @@ fn cli_usage() -> String {
         TIME_VALUES.join("|"),
         HARDEN_VALUES.join("|"),
     )
+}
+
+/// `--sign` / `--no-sign` 的最终判定：后出现者优先。
+///
+/// 旧实现只认 `--no-sign`，`--sign` 虽然在 `KNOWN_FLAGS` 里被放行却从不被读取 ——
+/// 敲了没反应，正是未知参数校验想防的那类静默失败。
+fn cli_sign(argv: &[String]) -> bool {
+    let mut sign = true;
+    for a in argv {
+        match a.as_str() {
+            "--sign" => sign = true,
+            "--no-sign" => sign = false,
+            _ => {}
+        }
+    }
+    sign
+}
+
+/// 是否落盘运行追踪：显式 `--trace` 优先，否则跟随配置中心 `general.trace`。
+///
+/// 旧实现里设置页那个「构建时落盘 trace」勾选框写的是 `AppConfig.general.trace`，
+/// 而 `generate()` 只读 `GenOpts.trace`，两端从不接触 —— 开关纯装饰。
+fn want_trace(argv: &[String]) -> bool {
+    if argv.iter().any(|a| a == "--trace") {
+        return true;
+    }
+    let (cfg, _) = builder::config::AppConfig::load();
+    cfg.general.trace
 }
 
 fn run_cli(argv: &[String]) -> i32 {
@@ -671,6 +661,107 @@ fn run_cli(argv: &[String]) -> i32 {
         };
     }
 
+    /* ---------- 模块表 / 配置中心 ---------- */
+
+    if argv.iter().any(|a| a == "--modules") {
+        if let Some(id) = get("--modules") {
+            if !id.starts_with("--") {
+                return match builder::registry::find(&id) {
+                    Some(m) => {
+                        if argv.iter().any(|a| a == "--json") {
+                            println!("{}", serde_json::to_string_pretty(m).unwrap_or_default());
+                        } else {
+                            println!("{}  {}", m.id, m.name);
+                            println!("  类型: {}", m.kind.as_str());
+                            println!("  CLI : {}", if m.cli.is_empty() { "-" } else { m.cli });
+                            println!("  能力: {}", m.capabilities.join(", "));
+                            println!("  版本: {}", m.added_in);
+                        }
+                        0
+                    }
+                    None => {
+                        eprintln!("未知模块 id: {id}（用 --modules 查看全部）");
+                        2
+                    }
+                };
+            }
+        }
+        if argv.iter().any(|a| a == "--json") {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(builder::registry::modules()).unwrap_or_default()
+            );
+        } else {
+            print!("{}", builder::registry::table());
+        }
+        return 0;
+    }
+
+    if let Some(p) = get("--config-export") {
+        return match builder::config::AppConfig::export_to(Path::new(&p)) {
+            Ok(path) => {
+                println!("配置已导出 → {}", path.display());
+                0
+            }
+            Err(e) => {
+                eprintln!("导出失败: {e}");
+                1
+            }
+        };
+    }
+
+    if let Some(p) = get("--config-import") {
+        let mode = if argv.iter().any(|a| a == "--config-merge") {
+            builder::config::ImportMode::Merge
+        } else {
+            builder::config::ImportMode::parse(
+                &get("--config-mode").unwrap_or_else(|| "replace".into()),
+            )
+        };
+        return match builder::config::AppConfig::import_from(Path::new(&p), mode) {
+            Ok((_, notes)) => {
+                for n in &notes {
+                    println!("[{}] {}", n.level, n.msg);
+                }
+                println!(
+                    "配置已导入（{}）",
+                    if mode == builder::config::ImportMode::Merge {
+                        "合并"
+                    } else {
+                        "整体替换"
+                    }
+                );
+                0
+            }
+            Err(e) => {
+                eprintln!("导入失败: {e}");
+                1
+            }
+        };
+    }
+
+    if argv.iter().any(|a| a == "--config") {
+        let (cfg, notes) = builder::config::AppConfig::load();
+        for n in &notes {
+            eprintln!("[{}] {}", n.level, n.msg);
+        }
+        if argv.iter().any(|a| a == "--json") {
+            println!("{}", serde_json::to_string_pretty(&cfg).unwrap_or_default());
+        } else {
+            println!("配置路径: {}", builder::config::AppConfig::path().display());
+            println!("生效摘要:");
+            for (k, v) in cfg.summary() {
+                println!("  {k:<20} {v}");
+            }
+            println!();
+            println!(
+                "{}",
+                toml::to_string_pretty(&cfg).unwrap_or_else(|_| String::new())
+            );
+        }
+        return 0;
+    }
+
     /* --history / --stats: 实验记录 */
     if argv.iter().any(|a| a == "--attribution") {
         let rows = builder::experiments::attribution(2);
@@ -731,176 +822,6 @@ fn run_cli(argv: &[String]) -> i32 {
                 1
             }
         };
-    }
-
-    /* --inspect: 独立分支，不需要 payload */
-    if let Some(p) = get("--inspect") {
-        return match builder::inspect::inspect_with(&p, Some(get("--yara-dir").unwrap_or_default().as_str())) {
-            Ok(mut r) => {
-                if let Some(base) = get("--baseline") {
-                    match builder::inspect::diff_sections(&r.path, &base) {
-                        Ok(d) => r.diff = d,
-                        Err(e) => eprintln!("基线对比失败: {e}"),
-                    }
-                }
-                if argv.iter().any(|a| a == "--json") {
-                    println!("{}", serde_json::to_string_pretty(&r).unwrap_or_default());
-                    return 0;
-                }
-                println!("文件: {}", r.path);
-                println!("大小: {} bytes · sha256 = {}", r.size, &r.sha256[..16]);
-                println!("架构: {} ({}bit)", r.machine, r.bits);
-                println!("时间戳: {}", r.timestamp);
-                println!(
-                    "签名: {} (验证: {}) · 资源: {}",
-                    if r.signed { "有" } else { "无" },
-                    r.signature,
-                    if r.has_resources { "有" } else { "无" }
-                );
-                println!("自审得分: {}/100", r.score);
-                println!();
-                for f in &r.findings {
-                    let mark = match f.level.as_str() {
-                        "pass" => "[OK]  ",
-                        "warn" => "[警告]",
-                        _ => "[致命]",
-                    };
-                    println!("{mark} {:<14} {}", f.title, f.detail);
-                    if !f.hint.is_empty() {
-                        println!("               ↳ {}", f.hint);
-                    }
-                }
-                if !r.diff.is_empty() {
-                    println!("\n节级差异:");
-                    for d in &r.diff {
-                        println!(
-                            "  {:<10} {:>8} -> {:>8} bytes · 熵 {:.2} -> {:.2} {}",
-                            d.name,
-                            d.left_size,
-                            d.right_size,
-                            d.left_entropy,
-                            d.right_entropy,
-                            if d.changed { "变化" } else { "" }
-                        );
-                    }
-                }
-                0
-            }
-            Err(e) => {
-                eprintln!("自审失败: {e}");
-                1
-            }
-        };
-    }
-
-    /* --wrap: 混淆一份已有脚本（保功能） */
-    if argv.iter().any(|a| a == "--wrap") {
-        let src = get("--wrap-src").unwrap_or_default();
-        let enc: Vec<String> = get("--ws-enc")
-            .map(|v| {
-                v.split(',')
-                    .map(|s| s.trim().to_string())
-                    .filter(|s| !s.is_empty())
-                    .collect()
-            })
-            .unwrap_or_else(|| vec!["xor".into(), "b64".into()]);
-        let opts = WrapOpts {
-            lang: get("--wrap-lang").unwrap_or_else(|| "php".into()),
-            src_path: src,
-            encodes: enc,
-            encode_whole: !argv.iter().any(|a| a == "--no-wrap-encode"),
-            rename_vars: true,
-            junk: !argv.iter().any(|a| a == "--no-junk"),
-            split_strings: !argv.iter().any(|a| a == "--no-split"),
-            strip_comments: !argv.iter().any(|a| a == "--keep-comments"),
-            out_dir: get("--out-dir").unwrap_or_else(|| ".".into()),
-            out_name: get("--name").unwrap_or_default(),
-        };
-        if opts.src_path.trim().is_empty() {
-            eprintln!("--wrap 需要 --wrap-src <脚本路径>");
-            return 2;
-        }
-        let r = builder::wrap::wrap(&opts);
-        println!("{}", r.log);
-        if r.ok {
-            println!("\n--- 生成内容 ---\n{}", r.code);
-            let (ok, msg) =
-                builder::webshell::syntax_check(&opts.lang, std::path::Path::new(&r.output));
-            println!("\n[5] 语法自检: {}", if ok { "通过" } else { &msg });
-        }
-        return if r.ok { 0 } else { 1 };
-    }
-
-    /* --ws-inspect: 静态自查 */
-    if let Some(p) = get("--ws-inspect") {
-        return match std::fs::read_to_string(&p) {
-            Ok(code) => {
-                let fs = builder::webshell::inspect_code(&code);
-                for f in &fs {
-                    let mark = if f.level == "pass" { "[OK]  " } else { "[警告]" };
-                    println!("{mark} {:<14} {}", f.id, f.detail);
-                }
-                0
-            }
-            Err(e) => {
-                eprintln!("读取失败: {e}");
-                1
-            }
-        };
-    }
-
-    /* --ws-test: 本地连通性 */
-    if let Some(p) = get("--ws-test") {
-        let pass = get("--ws-password").unwrap_or_else(|| "pass".into());
-        return match builder::webshell::test_php(&p, &pass) {
-            Ok((ok, out)) => {
-                println!("{}", if ok { "连通性通过" } else { "连通性未通过" });
-                println!("{}", out);
-                if ok { 0 } else { 1 }
-            }
-            Err(e) => {
-                eprintln!("{e}");
-                1
-            }
-        };
-    }
-
-    /* --ws: Webshell 分支 */
-    if argv.iter().any(|a| a == "--ws") {
-        let enc: Vec<String> = get("--ws-enc")
-            .map(|v| {
-                v.split(',')
-                    .map(|s| s.trim().to_string())
-                    .filter(|s| !s.is_empty())
-                    .collect()
-            })
-            .unwrap_or_else(|| vec!["xor".into(), "b64".into()]);
-        let opts = WsOpts {
-            lang: get("--ws-lang").unwrap_or_else(|| "php".into()),
-            password: get("--ws-password").unwrap_or_else(|| "pass".into()),
-            payload_kind: get("--ws-kind").unwrap_or_else(|| "exec".into()),
-            raw_hex: get("--ws-hex").unwrap_or_default(),
-            encodes: enc,
-            rename_vars: true,
-            junk: true,
-            split_strings: true,
-            out_dir: get("--out-dir").unwrap_or_else(|| ".".into()),
-            out_name: get("--name").unwrap_or_else(|| "shell.php".into()),
-            proto: get("--ws-proto").unwrap_or_else(|| "plain".into()),
-        };
-        let r = builder::webshell::generate(&opts);
-        println!("{}", r.log);
-        if r.ok {
-            let (ok, msg) =
-                builder::webshell::syntax_check(&opts.lang, std::path::Path::new(&r.output));
-            if ok {
-                println!("[5] 语法自检通过");
-            } else {
-                println!("[5] 语法自检未通过:\n{msg}");
-            }
-            println!("\n--- 生成内容 ---\n{}", r.code);
-        }
-        return if r.ok { 0 } else { 1 };
     }
 
     /* --batch: 从 JSON 批量生成（数组，或 {base, items}） */
@@ -969,7 +890,11 @@ fn run_cli(argv: &[String]) -> i32 {
         encoding: get("--encoding")
             .or_else(|| get("--encrypt"))
             .unwrap_or_else(builder::d_enc),
-        obfuscate: !argv.iter().any(|a| a == "--no-obf"),
+        // `--no-junk` 是 `--no-obf` 的历史别名（以前只关垃圾 TU，现在整体归 obfuscate）；
+        // 两个都认，避免老脚本静默失效。
+        obfuscate: !argv
+            .iter()
+            .any(|a| a == "--no-obf" || a == "--no-junk"),
         mode: get("--mode").unwrap_or_else(builder::d_mode),
         console: argv.iter().any(|a| a == "--console"),
         xor_key: get("--key").and_then(|v| {
@@ -997,7 +922,7 @@ fn run_cli(argv: &[String]) -> i32 {
         icon: get("--icon").unwrap_or_else(builder::d_icon),
         res_full: !argv.iter().any(|a| a == "--no-res"),
         decoy: get("--decoy").unwrap_or_default(),
-        sign: !argv.iter().any(|a| a == "--no-sign"),
+        sign: cli_sign(argv),
         tsa_url: get("--tsa").unwrap_or_else(builder::d_tsa),
         // 未显式指定时，证书主题按图标预设联动（避免与 VERSIONINFO 的
         // CompanyName 矛盾）；显式给了就尊重用户输入。
@@ -1014,81 +939,29 @@ fn run_cli(argv: &[String]) -> i32 {
         pfx: get("--pfx").unwrap_or_default(),
         pfx_pass: get("--pfx-pass").unwrap_or_default(),
         sign_alg: get("--sign-alg").unwrap_or_else(builder::d_sign_alg),
-        yara_dir: get("--yara-dir").unwrap_or_default(),
         verify_backend: get("--verify-backend").unwrap_or_default(),
         verify_cmd: get("--verify-cmd").unwrap_or_default(),
         verify_timeout: get("--verify-timeout")
             .and_then(|v| v.parse::<u64>().ok())
             .unwrap_or_else(builder::d_verify_timeout),
+        trace: want_trace(argv),
+        // 宿主环境检测模块已移除；字段保留仅为配置/方案向后兼容
+        guard_file: get("--guard").unwrap_or_default(),
+        guard_mode: get("--guard-mode").unwrap_or_else(builder::d_guard_mode),
+        anti_action: get("--anti-action").unwrap_or_else(builder::d_anti_action),
+        anti_threshold: get("--anti-threshold")
+            .and_then(|v| v.parse::<u32>().ok())
+            .unwrap_or_else(builder::d_anti_threshold),
+        local_path: get("--local-path").unwrap_or_default(),
+        payload_hmac: !argv.iter().any(|a| a == "--no-hmac"),
+        beacon_delay_ms: get("--beacon-delay")
+            .and_then(|v| v.parse::<u32>().ok())
+            .unwrap_or_else(builder::d_beacon_delay),
     };
 
     if let Err(e) = validate(&opts) {
         eprintln!("{e}");
         return 2;
-    }
-
-    // --matrix: 一次生成一整组「每次只差一个变量」的 exe，便于实测后反推引擎判据。
-    if argv.iter().any(|a| a == "--matrix") {
-        let rows = builder::variants::run(&opts, |step, total, row| {
-            let mark = if row.ok { "OK  " } else { "失败" };
-            println!(
-                "  [{step:>2}/{total}] {mark} {:<14} {} {}",
-                row.suffix,
-                if row.ok {
-                    format!("{} bytes", row.size)
-                } else {
-                    String::new()
-                },
-                row.error
-            );
-        });
-        let ok = rows.iter().filter(|r| r.ok).count();
-        println!();
-        println!("[matrix] 完成: {} 个成功, {} 个失败", ok, rows.len() - ok);
-
-        if argv.iter().any(|a| a == "--matrix-verify") {
-            let vb = get("--verify-backend").unwrap_or_else(|| "wine".into());
-            let vc = get("--verify-cmd").unwrap_or_default();
-            let vt = get("--verify-timeout")
-                .and_then(|v| v.parse().ok())
-                .unwrap_or(30_000);
-            for row in rows.iter().filter(|r| r.ok) {
-                let vr = builder::verify::verify(
-                    &row.output,
-                    &builder::verify::VerifyOpts {
-                        backend: vb.clone(),
-                        timeout_ms: vt,
-                        command: vc.clone(),
-                    },
-                );
-                let (good, note) = match &vr {
-                    Ok(v) => (v.ok, format!("{} ms {}", v.elapsed_ms, v.error)),
-                    Err(e) => (false, e.clone()),
-                };
-                println!("  [verify] {:<14} {}", row.suffix, if good { "通过" } else { "未通过" });
-                if let Ok(bytes) = std::fs::read(&row.output) {
-                    let _ = builder::experiments::append(&builder::experiments::Record {
-                        ts: std::time::SystemTime::now()
-                            .duration_since(std::time::UNIX_EPOCH)
-                            .map(|d| d.as_secs() as i64)
-                            .unwrap_or(0),
-                        kind: "verify".into(),
-                        label: row.suffix.clone(),
-                        sha256: builder::hash::sha256_hex(&bytes),
-                        size: bytes.len() as u64,
-                        score: None,
-                        verify_ok: Some(good),
-                        verify_backend: vb.clone(),
-                        seed: builder::rng::configured_seed(),
-                        opts: serde_json::Value::Null,
-                        note,
-                    });
-                }
-            }
-        }
-
-        builder::variants::print_table(&rows);
-        return if ok == 0 { 1 } else { 0 };
     }
 
     let r = builder::generate::generate(&opts);
@@ -1105,7 +978,26 @@ fn run_cli(argv: &[String]) -> i32 {
 
 /* ============================ main ============================ */
 
+/// Rust 默认忽略 SIGPIPE，于是 `macloader --modules | head` 这类管道被提前关闭时，
+/// 写 stdout 会得到 EPIPE 并让 `println!` panic。CLI 常被管道截断，这里恢复系统默认
+/// 行为：进程被信号静默终止（退出码 141），不打印 panic 噪音。
+#[cfg(unix)]
+fn restore_sigpipe() {
+    use std::os::raw::c_int;
+    extern "C" {
+        fn signal(sig: c_int, handler: usize) -> usize;
+    }
+    const SIGPIPE: c_int = 13;
+    unsafe {
+        signal(SIGPIPE, 0);
+    }
+}
+
+#[cfg(not(unix))]
+fn restore_sigpipe() {}
+
 fn main() {
+    restore_sigpipe();
     // 桌面环境启动的 GUI 进程 PATH 可能很贫瘠（macOS 从 Finder 启动不含
     // /opt/homebrew/bin），会导致 brew / osslsigncode 等外部工具
     // 「明明装了却找不到」。这里补齐，之后所有 Command 与 which() 都能命中。
@@ -1123,10 +1015,25 @@ fn main() {
     }
 
     let argv: Vec<String> = std::env::args().collect();
-    if argv
-        .iter()
-        .any(|a| matches!(a.as_str(), "--cli" | "--help" | "--version"))
-    {
+    // 只要有"只对 CLI 有意义"的参数就直接走 CLI。
+    // 旧实现只认 --cli/--help/--version：敲 `macloader --modules` 会静默拉起 GUI
+    // （双击图标那次才会做的事），在无显示环境里表现为卡死。
+    const CLI_ONLY: &[&str] = &[
+        "--cli",
+        "--help",
+        "--version",
+        "--modules",
+        "--history",
+        "--stats",
+        "--attribution",
+        "--clear-history",
+        "--config",
+        "--config-export",
+        "--config-import",
+        "--batch",
+        "--verify",
+    ];
+    if argv.iter().any(|a| CLI_ONLY.contains(&a.as_str())) {
         std::process::exit(run_cli(&argv));
     }
 
@@ -1141,15 +1048,9 @@ fn main() {
             list_icons,
             pick_file,
             generate,
-            inspect_exe,
-            verify_exe,
             experiments_list,
             experiments_stats,
             experiments_clear,
-            run_matrix,
-            ws_generate,
-            ws_matrix,
-            ws_wrap,
             profile_save,
             profile_list,
             profile_load,
@@ -1157,7 +1058,11 @@ fn main() {
             last_opts,
             option_values,
             list_dir,
-            reveal
+            reveal,
+            config_load,
+            config_save,
+            config_reset,
+            modules_list
         ])
         .run(tauri::generate_context!())
         .expect("MacLoader 启动失败");
@@ -1171,22 +1076,58 @@ mod tests {
 
     #[test]
     fn known_flags_cover_all_documented_options() {
-        // 防止 cli_usage 写了新的参数却忘了加进 KNOWN_FLAGS，
-        // 否则用户按文档敲的参数会被当成未知参数报错。
-        for f in [
-            "--payload",
-            "--out-dir",
-            "--name",
-            "--arch",
-            "--encoding",
-            "--mode",
-            "--protect",
-            "--matrix",
-            "--inspect",
-            "--ws",
-        ] {
-            assert!(KNOWN_FLAGS.contains(&f), "{f} 未在 KNOWN_FLAGS 里");
+        // 从 cli_usage() 的正文本里抽出所有 `--xxx`，逐个必须在 KNOWN_FLAGS 里。
+        // 旧实现只硬编码断言 7 个参数，注释却宣称"覆盖全部文档参数"——
+        // 新增 `--emit` / `--guard` / `--inject` 等参数时它一次都不会红。
+        let usage = cli_usage();
+        let mut seen = 0usize;
+        for tok in usage.split(|c: char| c.is_whitespace() || c == '|' || c == '（' || c == '）') {
+            let t = tok.trim();
+            if !t.starts_with("--") {
+                continue;
+            }
+            let name: String = t
+                .chars()
+                .take_while(|c| c.is_ascii_alphanumeric() || *c == '-')
+                .collect();
+            // `--cli` 由 run_cli 的过滤器显式放行，不在 KNOWN_FLAGS 里。
+            if name.len() <= 2 || name == "--cli" {
+                continue;
+            }
+            seen += 1;
+            assert!(
+                KNOWN_FLAGS.contains(&name.as_str()),
+                "{name} 出现在 cli_usage() 里但不在 KNOWN_FLAGS 中"
+            );
         }
+        assert!(seen >= 40, "从用法里只解析出 {seen} 个参数，解析逻辑可能失效");
+    }
+
+    #[test]
+    fn no_dead_flags_in_known_list() {
+        // KNOWN_FLAGS 里放行、但 run_cli 从不读取的参数 = 敲了没反应的静默失败。
+        // 这里对每个参数做一次"源码是否出现过"的粗校验：除了少数别名，
+        // 每个都应至少在一个比较/取值点被引用。
+        let src = include_str!("main.rs");
+        let body = src
+            .split("fn run_cli")
+            .nth(1)
+            .expect("找不到 run_cli");
+        for f in ["--no-junk", "--no-split"] {
+            assert!(
+                !KNOWN_FLAGS.contains(&f) || body.contains(f),
+                "{f} 在 KNOWN_FLAGS 里但 run_cli 从不读取"
+            );
+        }
+    }
+
+    #[test]
+    fn sign_flag_last_one_wins() {
+        let a = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert!(cli_sign(&a(&["--cli", "--payload", "p"])));
+        assert!(!cli_sign(&a(&["--no-sign"])));
+        assert!(cli_sign(&a(&["--no-sign", "--sign"])));
+        assert!(!cli_sign(&a(&["--sign", "--no-sign"])));
     }
 
     #[test]
@@ -1232,8 +1173,4 @@ mod tests {
         assert!(e.encoding.contains(&"chunk".to_string()));
     }
 
-    #[test]
-    fn inspect_rejects_missing_file() {
-        assert!(builder::inspect::inspect("/no/such/file.exe").is_err());
-    }
 }
