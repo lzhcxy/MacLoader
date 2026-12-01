@@ -85,11 +85,9 @@ junk="$(find "$DIST" -type f \
   \( -name '*.bak' -o -name '*.orig' -o -name '*~' -o -name '*.tmp' \
      -o -name '*.log' -o -name '.DS_Store' -o -name 'Thumbs.db' \) 2>/dev/null)"
 if [ -n "$junk" ]; then
-  if [ "$junk" = "$DIST/.DS_Store" ]; then
-    warn ".DS_Store 会被一并嵌入（仓库刻意保留, 见 .gitignore 注释）"
-  else
-    bad "dist/ 里有临时文件: $(echo "$junk" | tr '\n' ' ')"
-  fi
+  # .DS_Store 也曾是"刻意保留"的例外；现在 .gitignore 统一忽略它，
+  # 于是任何临时文件（含 .DS_Store）都算污染。
+  bad "dist/ 里有临时文件: $(echo "$junk" | tr '\n' ' ')"
 else
   ok "dist/ 没有临时文件"
 fi
